@@ -1,6 +1,6 @@
 # Multi-Agent AI Code Reviewer
 
-An automated GitHub Pull Request code review system built with **LangGraph**, **LangChain**, **Groq**, **FastAPI**, and **Pydantic v2**. Whenever a PR is opened or updated, specialized AI agents inspect the diff in parallel across security, logic, performance, style, and test coverage—then an aggregator deduplicates, ranks, and posts inline review comments plus a summary back to GitHub.
+An on-demand GitHub Pull Request and repository code review system built with **LangGraph**, **LangChain**, **Groq**, **FastAPI**, **Pydantic v2**, and **React (ReviewBot Studio)**. You enter a repository and PR number (or branch/path in Full Code Review mode), optionally select files within a token budget, and run 5 specialized AI agents in parallel—then an aggregator deduplicates, ranks, and formats inline review comments plus a summary.
 
 ---
 
@@ -33,12 +33,12 @@ This project solves both problems with a **parallel multi-agent architecture**:
 - **Modular & Debuggable:** Adding a new reviewer (e.g., Documentation Agent) requires adding a single graph node, and each agent trace is observable individually via LangSmith.
 
 ### End-to-End Flow
-1. A developer opens a PR or pushes a new commit (`opened`, `synchronize`, `reopened`).
-2. GitHub sends a `pull_request` webhook event to the FastAPI backend.
-3. FastAPI verifies the `X-Hub-Signature-256` HMAC header, immediately returns `200 OK`, and queues the review in a background task/worker.
-4. The backend fetches PR changed files and patches via the GitHub API.
-5. LangGraph runs the specialist agents in parallel on the diff.
-6. The Aggregator deduplicates findings, ranks them by severity, determines the review event (`REQUEST_CHANGES` vs `COMMENT`), and posts inline comments + a summary back to the PR.
+1. A developer enters a repository (`owner/repo`) and PR number (or branch/path) in **ReviewBot Studio** or calls `POST /review` / `POST /full-review`.
+2. Optionally, the UI loads the token-aware file list (`POST /files/preview`) so the developer can select specific files within the token budget.
+3. The FastAPI backend fetches the PR diff (or scoped repository files) via the GitHub API and enforces token/context budgets.
+4. LangGraph runs the enabled specialist agents in parallel on the budgeted files.
+5. The Aggregator validates schemas, deduplicates findings, ranks them by severity, and computes `REQUEST_CHANGES` vs `COMMENT`.
+6. Results stream live to the UI over SSE. In PR Review mode, inline comments (max 25) and summary are only posted to GitHub when `dry_run=false`.
 
 ---
 
@@ -46,9 +46,8 @@ This project solves both problems with a **parallel multi-agent architecture**:
 
 ```mermaid
 flowchart TD
-    Dev["Developer: PR Open / New Commit Push"] --> WH["GitHub Webhook (event: pull_request)"]
-    WH --> API["FastAPI Server (Signature Verify + Background Job)"]
-    API --> LG["LangGraph Orchestrator (Fetch Diff, Chunk Files, Shared State)"]
+    Dev["Developer: ReviewBot Studio UI / Manual API"] --> API["FastAPI Server (Auth Guard + Rate Limit + SSE)"]
+    API --> LG["LangGraph Orchestrator (Fetch Diff/Files, Token Budget, Shared State)"]
 
     Static["Static Tools (Optional: Bandit / Semgrep / ESLint)"] -.-> LG
     LG <--> Groq["Groq LLM (Llama 3.3 70B Versatile)"]
@@ -126,43 +125,65 @@ flowchart LR
 | **LLM Framework** | LangChain (`langchain-groq`, `langchain-core`) | Prompt templates, structured output, tool abstractions |
 | **LLM Provider** | Groq (`llama-3.3-70b-versatile`; `8B Instant` for lighter tasks) | High-speed inference with accessible free tier |
 | **Structured Output** | Pydantic v2 + `with_structured_output` | Strictly validated JSON responses from every agent |
-| **Backend API** | FastAPI + Uvicorn | Async webhook server and auto-generated `/docs` |
-| **GitHub Integration** | PyGithub or `httpx` (REST API); GitHub App in prod | Fetching PR diffs/files and posting inline review comments |
-| **Background Jobs** | FastAPI `BackgroundTasks` -> Celery/RQ + Redis (scale) | Satisfies GitHub's 10s webhook timeout |
+| **Backend API** | FastAPI + Uvicorn | Manual review API, SSE streaming, and auto-generated `/docs` |
+| **GitHub Integration** | PyGithub (REST API); GitHub App in prod | Fetching PR diffs/files and posting inline review comments |
 | **Database *(Optional)*** | PostgreSQL (Neon) / SQLite | Review history, repo settings, dashboard storage |
 | **Static Analysis *(Optional)*** | Bandit, Semgrep, ESLint, Ruff | Ground LLM findings with deterministic static checks |
 | **Code Parsing *(Optional)*** | `tree-sitter` | Language-aware, function-level diff chunking |
 | **Observability** | LangSmith (or Langfuse) | Per-agent trace inspection, token usage, latency |
-| **Dev Tunnel & Deploy** | `ngrok` / `cloudflared`, Docker + Render / Railway / AWS EC2 | Local webhook testing and containerized deployment |
-| **Dashboard *(Optional)*** | React + Vite + Tailwind | Review history, metrics, and configuration UI |
+| **Deploy** | Docker + Render / Railway / AWS EC2 | Containerized deployment |
+| **Dashboard** | React + Vite + TypeScript | ReviewBot Studio UI for manual PR & Full Code reviews |
 
 ---
 
 ## Project Structure
 
 ```text
-code-review-agent/
-├── app/
-│   ├── main.py              # FastAPI app (/webhook, /review, /reviews, /health)
-│   ├── config.py            # Environment config (GROQ_API_KEY, GITHUB_TOKEN, WEBHOOK_SECRET)
-│   ├── github_client.py     # Fetch PR diffs/files & post inline reviews
-│   ├── graph.py             # LangGraph StateGraph definition & compilation
-│   ├── state.py             # ReviewState TypedDict & Pydantic models (Issue, IssueList)
-│   ├── prompts.py           # Specialist agent system prompts
-│   └── agents/
-│       ├── security.py
-│       ├── bug_logic.py
-│       ├── performance.py
-│       ├── style.py
-│       ├── tests.py
-│       └── aggregator.py    # Deduplication, severity sorting & decision logic
-├── tests/
-├── requirements.txt
-├── Dockerfile
-└── .env.example
+multi_agent _code_reviewer/
+├── backend/
+│   ├── app/
+│   │   ├── main.py              # FastAPI app (/files/preview, /review, /full-review, /reviews, /health)
+│   │   ├── config.py            # Environment config loaded from backend/.env
+│   │   ├── errors.py            # Structured ReviewError diagnostics & exception mapping
+│   │   ├── github_client.py     # PR diff & scoped full-repo fetchers, inline comment posting
+│   │   ├── graph.py             # PR Review & Full Code Review LangGraph StateGraphs
+│   │   ├── state.py             # ReviewState TypedDict & strict ValidatedFinding schema
+│   │   ├── prompts.py           # Untrusted-delimiter prompts for 5 specialist agents
+│   │   └── agents/
+│   │       ├── base.py          # Token budgeter, chunking, structured LLM runner & retries
+│   │       ├── security.py
+│   │       ├── bug_logic.py
+│   │       ├── performance.py
+│   │       ├── style.py
+│   │       ├── tests.py
+│   │       └── aggregator.py    # Schema validation, dedupe, severity gate & fallback summary
+│   ├── tests/
+│   │   ├── test_core.py
+│   │   ├── test_full_review.py
+│   │   └── test_e2e_scenarios.py
+│   ├── requirements.txt
+│   ├── Dockerfile
+│   └── .env.example
+├── frontend/                    # ReviewBot Studio (React + Vite + TypeScript)
+│   ├── src/
+│   │   ├── App.tsx              # Mode switcher, config panel, tabs & diagnostics
+│   │   ├── api.ts               # SSE stream client & CORS/unreachable error builder
+│   │   ├── types.ts
+│   │   └── components/
+│   │       ├── PipelineBar.tsx
+│   │       ├── KpiCards.tsx
+│   │       └── ErrorDrawer.tsx  # Troubleshooting & suggested fix drawer
+│   ├── tests/
+│   │   └── error_drawer.test.ts
+│   ├── package.json
+│   └── .env.example
+├── docs/
+│   ├── ARCHITECTURE.md
+│   └── BUILD_PLAN.md
+└── README.md
 ```
 
-### Core Dependencies (`requirements.txt`)
+### Core Backend Dependencies (`backend/requirements.txt`)
 
 ```text
 fastapi
@@ -180,48 +201,67 @@ python-dotenv
 
 ## Quick Start & Local Testing
 
-### 1. Install Dependencies & Configure Environment
-```bash
+### 1. Backend Setup (`backend/`)
+```powershell
+cd backend
 python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-cp .env.example .env
+.\.venv\Scripts\pip.exe install -r requirements.txt
+copy .env.example .env
+```
+Fill in `GROQ_API_KEY` and `GITHUB_TOKEN` inside `backend/.env`, then start FastAPI:
+```powershell
+.\.venv\Scripts\uvicorn.exe app.main:app --reload --port 8000
 ```
 
-### 2. Run the FastAPI Server
-```bash
-uvicorn app.main:app --reload
+### 2. Frontend Setup (`frontend/` — ReviewBot Studio)
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+Open `http://localhost:5173`. `Dry Run` is enabled by default so testing never posts accidental comments to GitHub.
+
+### 3. Run Automated Verification Tests
+```powershell
+# Backend unit & end-to-end scenario tests
+cd backend
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+# Frontend build & error-drawer diagnostic tests
+cd frontend
+npm test
+npm run build
 ```
 
-### 3. Test Manually Before Connecting Webhooks
-Trigger a review directly via `POST /review` against a test repository containing an intentionally buggy PR (e.g., hardcoded password, SQL string concatenation, N+1 query):
-```bash
-curl -X POST http://localhost:8000/review \
-  -H "Content-Type: application/json" \
-  -d '{"repo": "owner/test-repo", "pr_number": 1}'
-```
+### 4. Test Manually via `POST /review` or `POST /full-review`
+```powershell
+# PR Review (dry_run=true default)
+curl -X POST http://localhost:8000/review `
+  -H "Content-Type: application/json" `
+  -d '{"repo": "owner/test-repo", "pr_number": 1, "dry_run": true}'
 
-### 4. Connect GitHub Webhooks Locally
-Expose your local server using `ngrok`:
-```bash
-ngrok http 8000
+# Full Code Review (branch/path/ignore-glob scoped, never posts to GitHub)
+curl -X POST http://localhost:8000/full-review `
+  -H "Content-Type: application/json" `
+  -d '{"repo": "owner/test-repo", "branch": "main", "target_path": "app"}'
 ```
-In your GitHub repository, navigate to **Settings > Webhooks > Add webhook**:
-- **Payload URL:** `https://<your-ngrok-domain>/webhook`
-- **Content type:** `application/json`
-- **Secret:** Matches `WEBHOOK_SECRET` in `.env`
-- **Events:** Select **Pull requests** (`opened`, `synchronize`, `reopened`)
 
 ---
 
-## Environment Variables
+## Environment Variables (`backend/.env`)
 
 ```ini
-GROQ_API_KEY=gsk_xxx
-GITHUB_TOKEN=ghp_xxx                 # Or GitHub App credentials for production
-WEBHOOK_SECRET=some-long-random-string
-LANGCHAIN_TRACING_V2=true            # Optional: LangSmith tracing
-LANGCHAIN_API_KEY=ls_xxx             # Optional: LangSmith API key
+GROQ_API_KEY=
+GROQ_MODEL=llama-3.3-70b-versatile
+GITHUB_TOKEN=                        # Or GitHub App credentials for production
+CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://[::1]:5173
+REVIEW_API_KEY=                      # Optional X-API-Key guard for manual/UI endpoints
+RATE_LIMIT_PER_MINUTE=30
+MAX_PR_TOKEN_BUDGET=6000
+MAX_CONTEXT_CHARS=2000
+DEFAULT_DRY_RUN=true
+LANGCHAIN_TRACING_V2=false           # Optional: LangSmith tracing
+LANGCHAIN_API_KEY=                   # Optional: LangSmith API key
 ```
 
 ---
@@ -232,11 +272,14 @@ LANGCHAIN_API_KEY=ls_xxx             # Optional: LangSmith API key
 
 | Endpoint | Description |
 | :--- | :--- |
-| `POST /webhook` | Receives GitHub `pull_request` events, verifies HMAC signature, and queues the review job |
-| `POST /review` | Manual trigger accepting `{"repo": "...", "pr_number": ...}` for testing |
-| `GET /reviews/{id}` | Returns stored review summary and findings JSON for a dashboard |
+| `POST /files/preview` | Lists PR or repo files with per-file estimated tokens and token-budget fit |
+| `POST /review` | Manual PR review trigger (`dry_run=true` by default) with token budget, file selection & agent toggles |
+| `POST /review/stream` | SSE stream emitting `step`, `result`, and structured `error` events for PR review |
+| `POST /full-review` | Branch/path/ignore-glob scoped Full Code Review (never calls `post_review`) |
+| `POST /full-review/stream` | SSE stream emitting `step`, `result`, and structured `error` events for Full Code Review |
+| `GET /reviews/{id}` | Returns stored review summary, findings, token metrics, and structured diagnostics |
 | `GET /reviews?repo=` | Lists historical reviews filtered by repository |
-| `GET /health` | Health/uptime check |
+| `GET /health` | Health/uptime check (`{"status": "ok"}`) |
 
 ### GitHub REST API Usage
 
@@ -261,9 +304,7 @@ LANGCHAIN_API_KEY=ls_xxx             # Optional: LangSmith API key
 | **Hallucinated issues** | Enforce strict `"changed lines only"` prompts with `temperature=0`, cross-check against static tools (Bandit/Semgrep), and add a confidence field |
 | **Duplicate comments** | Deduplicate in the Aggregator by `(file, line)` keeping highest severity; update/resolve prior bot comments on new pushes |
 | **GitHub inline line mismatch** | Parse patch hunks to map findings to valid `RIGHT`-side diff line numbers; move unmappable findings into the PR summary |
-| **10-second webhook timeout** | Verify signature and return `200 OK` immediately while running LangGraph asynchronously in a background worker |
-| **Parallel state overwrites** | Use `Annotated[list[dict], operator.add]` on `findings`, and store deduplicated results in a separate key (e.g., `final_findings`) |
-| **Secrets exposure** | Store keys in `.env`/secret managers, enforce `X-Hub-Signature-256` verification, and never log tokens |
+| **Secrets exposure** | Store keys in `.env`/secret managers, optionally enforce `REVIEW_API_KEY`, and never log tokens |
 
 ---
 
@@ -271,7 +312,7 @@ LANGCHAIN_API_KEY=ls_xxx             # Optional: LangSmith API key
 
 - **Minimal Code Exposure:** Only modified diff patches (and optional targeted file context) are sent to the LLM inference endpoint—not the full repository history.
 - **Self-Hosting Option:** Because the system is built on LangChain/LangGraph and OpenAI-compatible endpoints, Groq can be swapped for a self-hosted or VPC-hosted model when reviewing private/proprietary codebases.
-- **No Secret Logging:** Webhook payloads and auth tokens must never be persisted in application logs.
+- **No Secret Logging:** Auth tokens and API keys must never be persisted in application logs.
 - **Data Retention Policy:** Review findings stored in an optional database should follow your repository's retention policy and avoid storing raw source code outside transient in-memory processing.
 
 ---
@@ -289,5 +330,6 @@ LANGCHAIN_API_KEY=ls_xxx             # Optional: LangSmith API key
 
 ## Detailed Documentation
 
+- [**Function-by-Function Working Reference**](file:///c:/Users/HP/OneDrive/Desktop/null/multi_agent%20_code_reviewer/docs/FUNCTIONS_REFERENCE.md) — Complete breakdown of every module, class, and function across `backend/` and `frontend/`.
 - [**Architecture, Code Reference & Prompts**](file:///c:/Users/HP/OneDrive/Desktop/null/multi_agent%20_code_reviewer/docs/ARCHITECTURE.md) — LangGraph state design, core Python module templates, agent prompt engineering, JSON schemas, and MCP integration notes.
 - [**10-Day Build Plan, Deployment & APIs**](file:///c:/Users/HP/OneDrive/Desktop/null/multi_agent%20_code_reviewer/docs/BUILD_PLAN.md) — Day-by-day implementation roadmap, production deployment pipeline, and testing guide.
