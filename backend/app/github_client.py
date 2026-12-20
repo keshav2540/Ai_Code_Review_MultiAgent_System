@@ -5,10 +5,12 @@ import logging
 from pathlib import PurePosixPath
 import re
 from github import Auth, Github, GithubException
+from urllib3.util.retry import Retry
 
 from app.agents.base import build_token_batches, estimate_tokens
 from app.config import get_settings
 from app.errors import ReviewPipelineException, classify_github_exception, make_error
+from app.request_keys import bind_run_keys, require_request_key
 from app.state import ReviewState
 
 logger = logging.getLogger(__name__)
@@ -113,18 +115,26 @@ def extract_valid_right_lines(patch: str) -> set[int]:
     return valid_lines
 
 
+def _build_github_retry() -> Retry:
+    """Retry/backoff configuration for transient GitHub 5xx and primary/secondary rate limits."""
+    return Retry(
+        total=3,
+        backoff_factor=1.0,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset({"GET", "HEAD"}),
+        respect_retry_after_header=True,
+    )
+
+
 def _get_github_client() -> Github:
+    """Create a PyGithub client strictly from the logged-in user's decrypted token (fails closed)."""
+    token = require_request_key("GITHUB_TOKEN", stage="github")
     settings = get_settings()
-    if not settings.github_token:
-        raise ReviewPipelineException(
-            make_error(
-                "GITHUB_AUTH_OR_SCOPE_ERROR",
-                "github",
-                root_cause="GITHUB_TOKEN is not configured in backend/.env.",
-            ),
-            status_code=401,
-        )
-    return Github(auth=Auth.Token(settings.github_token))
+    return Github(
+        auth=Auth.Token(token),
+        timeout=settings.github_timeout_seconds,
+        retry=_build_github_retry(),
+    )
 
 
 def _load_repo_context(repo, ref_sha: str, state: ReviewState, max_context_chars: int) -> str:
@@ -480,6 +490,11 @@ def list_reviewable_files(
 
 def fetch_diff(state: ReviewState) -> dict:
     """Fetch PR metadata, filtered/selected diff patches, repo context, and apply token budget."""
+    with bind_run_keys(state):
+        return _fetch_diff_inner(state)
+
+
+def _fetch_diff_inner(state: ReviewState) -> dict:
     settings = get_settings()
     gh = _get_github_client()
     errors: list[dict] = []
@@ -560,6 +575,11 @@ def fetch_diff(state: ReviewState) -> dict:
 
 def fetch_repo_files(state: ReviewState) -> dict:
     """Fetch ALL selected/scoped repository files and plan token-sized batches (never skips selected files)."""
+    with bind_run_keys(state):
+        return _fetch_repo_files_inner(state)
+
+
+def _fetch_repo_files_inner(state: ReviewState) -> dict:
     settings = get_settings()
     gh = _get_github_client()
     errors: list[dict] = []
@@ -655,6 +675,11 @@ def fetch_repo_files(state: ReviewState) -> dict:
 
 def post_review(state: ReviewState) -> dict:
     """Map findings to RIGHT-side diff comments (max 25) and optionally post to GitHub."""
+    with bind_run_keys(state):
+        return _post_review_inner(state)
+
+
+def _post_review_inner(state: ReviewState) -> dict:
     settings = get_settings()
     valid_lines_by_file = {
         f["filename"]: set(f.get("valid_lines", []))
@@ -663,6 +688,7 @@ def post_review(state: ReviewState) -> dict:
 
     findings = state.get("final_findings", [])
     inline_comments: list[dict] = []
+    inline_findings: list[dict] = []
     summary_only: list[dict] = []
     unmapped_count = 0
     overflow_count = 0
@@ -676,6 +702,7 @@ def post_review(state: ReviewState) -> dict:
             unmapped_count += 1
             summary_only.append(finding)
         elif len(inline_comments) < settings.max_inline_comments:
+            inline_findings.append(finding)
             inline_comments.append(
                 {
                     "path": file_path,
@@ -710,25 +737,82 @@ def post_review(state: ReviewState) -> dict:
             ).model_dump()
         )
 
+    def _build_body(base_summary: str, extra_findings: list[dict], note: str = "") -> str:
+        text = base_summary
+        if note:
+            text = f"{text}\n\n{note}"
+        if extra_findings:
+            extra_lines = "\n".join(
+                f"- **[{f['severity'].upper()}] `{f['file']}:{f['line']}` ({f['agent']})** — {f['message']} *Suggestion: {f['suggestion']}*"
+                for f in extra_findings
+            )
+            text = f"{text}\n\n### Additional Findings\n{extra_lines}"
+        return text
+
     if state.get("post_to_github", True):
         gh = _get_github_client()
+        base_summary = state.get("summary", "Automated multi-agent review complete.")
+        event = state.get("decision", "COMMENT")
+        downgraded_note = ""
         try:
             pr = gh.get_repo(state["repo"]).get_pull(state["pr_number"])
-            body = state.get("summary", "Automated multi-agent review complete.")
-            if summary_only:
-                extra_lines = "\n".join(
-                    f"- **[{f['severity'].upper()}] `{f['file']}:{f['line']}` ({f['agent']})** — {f['message']} *Suggestion: {f['suggestion']}*"
-                    for f in summary_only
-                )
-                body = f"{body}\n\n### Additional Findings\n{extra_lines}"
-
-            pr.create_review(
-                body=body,
-                event=state.get("decision", "COMMENT"),
-                comments=inline_comments,
-            )
         except GithubException as exc:
             raise classify_github_exception(exc, "post_review") from exc
+
+        # Retry safely on recoverable GitHub 422 cases (at most 2 fallbacks, never infinite):
+        # 1) REQUEST_CHANGES on your own PR -> downgrade to COMMENT
+        # 2) Rejected inline comment line/path -> move all inline findings to summary body
+        for _attempt in range(3):
+            body = _build_body(base_summary, summary_only, downgraded_note)
+            try:
+                pr.create_review(
+                    body=body,
+                    event=event,
+                    comments=inline_comments,
+                )
+                break
+            except GithubException as exc:
+                if getattr(exc, "status", None) != 422:
+                    raise classify_github_exception(exc, "post_review") from exc
+                data = getattr(exc, "data", None)
+                detail = str(data if isinstance(data, dict) else exc).lower()
+                if event == "REQUEST_CHANGES" and (
+                    "own pull request" in detail or "request changes" in detail
+                ):
+                    logger.warning("GitHub rejected REQUEST_CHANGES on own PR; retrying as COMMENT.")
+                    event = "COMMENT"
+                    downgraded_note = (
+                        "*(Posted as `COMMENT` because GitHub does not allow "
+                        "`REQUEST_CHANGES` on your own pull request.)*"
+                    )
+                    errors.append(
+                        make_error(
+                            "REVIEW_EVENT_DOWNGRADED",
+                            "post_review",
+                        ).model_dump()
+                    )
+                    continue
+                if inline_comments:
+                    logger.warning(
+                        "GitHub rejected %d inline comment(s) with HTTP 422; falling back to summary-only review.",
+                        len(inline_comments),
+                    )
+                    moved_count = len(inline_comments)
+                    summary_only = inline_findings + summary_only
+                    inline_findings = []
+                    inline_comments = []
+                    errors.append(
+                        make_error(
+                            "INLINE_LINE_UNMAPPED",
+                            "post_review",
+                            root_cause=(
+                                f"GitHub rejected {moved_count} inline comment(s) (HTTP 422); "
+                                "all findings were posted in the review summary body instead."
+                            ),
+                        ).model_dump()
+                    )
+                    continue
+                raise classify_github_exception(exc, "post_review") from exc
 
     result: dict = {
         "unmapped_findings": summary_only,

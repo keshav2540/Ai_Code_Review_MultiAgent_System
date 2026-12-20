@@ -25,7 +25,7 @@ test("backend-unreachable produces structured CORS_OR_BACKEND_UNREACHABLE error 
   assert.equal(online, false);
 
   let capturedError: ReviewError | null = null;
-  await streamReview(unreachableUrl, "", sampleConfig, {
+  await streamReview(unreachableUrl, sampleConfig, {
     onStep: () => {
       assert.fail("Did not expect step event when backend is unreachable");
     },

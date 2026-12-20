@@ -22,10 +22,16 @@ class ReviewError(BaseModel):
 class ReviewPipelineException(Exception):
     """Controlled exception carrying a structured ReviewError and HTTP status code."""
 
-    def __init__(self, error: ReviewError, status_code: int = 500) -> None:
+    def __init__(
+        self,
+        error: ReviewError,
+        status_code: int = 500,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(error.summary)
         self.error = error
         self.status_code = status_code
+        self.headers = headers or {}
 
 
 ERROR_CATALOG: dict[str, dict] = {
@@ -33,7 +39,7 @@ ERROR_CATALOG: dict[str, dict] = {
         "severity": "error",
         "summary": "GitHub authentication or permission check failed.",
         "root_cause": "GITHUB_TOKEN is missing, expired, or lacks repository Pull Request/Contents permissions.",
-        "suggested_fix": "Check GITHUB_TOKEN in .env, confirm it is not expired, and grant Pull requests (read/write) and Contents (read) scopes.",
+        "suggested_fix": "Check your GitHub Token in Settings, confirm it is not expired, and grant Pull requests (read/write) and Contents (read) scopes.",
         "retryable": False,
     },
     "GITHUB_RATE_LIMIT": {
@@ -85,11 +91,46 @@ ERROR_CATALOG: dict[str, dict] = {
         "suggested_fix": "Inspect the Additional Findings section of the summary or split large PRs into smaller changes.",
         "retryable": False,
     },
+    "REVIEW_EVENT_DOWNGRADED": {
+        "severity": "warning",
+        "summary": "Review posted as COMMENT (GitHub blocks REQUEST_CHANGES on your own PR).",
+        "root_cause": "GitHub does not allow REQUEST_CHANGES on a pull request opened by the same token owner. The review was posted successfully as a COMMENT instead.",
+        "suggested_fix": "No action needed — your review is live on GitHub. Use a separate bot/reviewer GitHub token if you want REQUEST_CHANGES.",
+        "retryable": False,
+    },
     "API_UNAUTHORIZED": {
         "severity": "error",
-        "summary": "API key missing or invalid for protected review endpoint.",
-        "root_cause": "REVIEW_API_KEY is enabled on the backend and the request lacked a matching X-API-Key header.",
-        "suggested_fix": "Provide the matching X-API-Key header in ReviewBot Studio or unset REVIEW_API_KEY for local-only dev.",
+        "summary": "Authentication required.",
+        "root_cause": "You are not logged in or your session has expired.",
+        "suggested_fix": "Sign in to Code Review Studio and try again.",
+        "retryable": False,
+    },
+    "INVALID_CREDENTIALS": {
+        "severity": "error",
+        "summary": "Invalid credentials.",
+        "root_cause": "The user ID or password did not match.",
+        "suggested_fix": "Check your user ID and password and try again.",
+        "retryable": True,
+    },
+    "MISSING_USER_SECRET": {
+        "severity": "error",
+        "summary": "Required key is missing in Settings.",
+        "root_cause": "Your account has not saved a required API key/token yet.",
+        "suggested_fix": "Open Settings and save your required keys before running a review.",
+        "retryable": False,
+    },
+    "SECRET_VALIDATION_ERROR": {
+        "severity": "error",
+        "summary": "Invalid key format or empty value.",
+        "root_cause": "The submitted secret value was empty or did not match the expected format.",
+        "suggested_fix": "Enter a valid non-empty key matching the required prefix and save again.",
+        "retryable": False,
+    },
+    "SECRET_DECRYPTION_FAILED": {
+        "severity": "error",
+        "summary": "Unable to decrypt saved secret.",
+        "root_cause": "Stored ciphertext could not be decrypted with the current server encryption key.",
+        "suggested_fix": "Re-save the key in Settings or contact the administrator to verify ENCRYPTION_KEY.",
         "retryable": False,
     },
     "API_RATE_LIMIT": {
@@ -98,6 +139,13 @@ ERROR_CATALOG: dict[str, dict] = {
         "root_cause": "Backend per-minute rate limit for manual review triggers was exceeded.",
         "suggested_fix": "Wait up to 60 seconds before triggering another manual review.",
         "retryable": True,
+    },
+    "CSRF_ORIGIN_REJECTED": {
+        "severity": "error",
+        "summary": "Cross-site request blocked.",
+        "root_cause": "The request Origin or Referer header did not match CORS_ALLOWED_ORIGINS.",
+        "suggested_fix": "Send requests from an allowed frontend origin listed in CORS_ALLOWED_ORIGINS.",
+        "retryable": False,
     },
     "INTERNAL_REVIEW_ERROR": {
         "severity": "error",
@@ -132,6 +180,24 @@ def make_error(
     )
 
 
+class MissingUserKeyError(ReviewPipelineException):
+    """Raised when an operation requires a user-level API key/token that is not active for this request."""
+
+    def __init__(self, key_name: str, label: str | None = None, stage: str = "secrets") -> None:
+        display = label or key_name
+        super().__init__(
+            make_error(
+                "MISSING_USER_SECRET",
+                stage=stage,
+                summary=f"Please add your {display} in Settings",
+                root_cause=f"Required setting {key_name} is not saved for your account.",
+                suggested_fix=f"Open Settings, save your {display} ({key_name}), and retry.",
+                retryable=False,
+            ),
+            status_code=400,
+        )
+
+
 def is_groq_rate_limit_or_timeout(exc: Exception) -> bool:
     """Return True when an exception indicates an LLM rate limit or network timeout."""
     name = type(exc).__name__.lower()
@@ -145,19 +211,47 @@ def is_groq_rate_limit_or_timeout(exc: Exception) -> bool:
     )
 
 
-def classify_github_exception(exc: GithubException, stage: str) -> ReviewPipelineException:
+def _extract_github_error_details(data: object) -> str:
+    """Extract GitHub REST API error detail entries from exc.data['errors']."""
+    if not isinstance(data, dict):
+        return ""
+    raw_errors = data.get("errors")
+    if not isinstance(raw_errors, list) or not raw_errors:
+        return ""
+    parts: list[str] = []
+    for item in raw_errors[:5]:
+        if isinstance(item, str) and item.strip():
+            parts.append(item.strip())
+        elif isinstance(item, dict):
+            msg = item.get("message")
+            field = item.get("field")
+            code = item.get("code")
+            if isinstance(msg, str) and msg.strip():
+                parts.append(msg.strip())
+            elif field or code:
+                parts.append(f"{field or 'field'}: {code or 'invalid'}")
+    return "; ".join(parts)
+
+
+def classify_github_exception(
+    exc: GithubException, stage: str
+) -> ReviewPipelineException:
     """Map a PyGithub GithubException into a sanitized ReviewPipelineException."""
     status = getattr(exc, "status", 500) or 500
     data = getattr(exc, "data", None)
     message = data.get("message", "") if isinstance(data, dict) else str(exc)
-    lowered = message.lower()
+    details = _extract_github_error_details(data)
+    full_message = f"{message} ({details})" if details else message
+    lowered = full_message.lower()
 
-    if status == 429 or (status == 403 and ("rate limit" in lowered or "secondary rate" in lowered)):
+    if status == 429 or (
+        status == 403 and ("rate limit" in lowered or "secondary rate" in lowered)
+    ):
         return ReviewPipelineException(
             make_error(
                 "GITHUB_RATE_LIMIT",
                 stage,
-                root_cause=f"GitHub responded with HTTP {status}: {message[:200]}",
+                root_cause=f"GitHub responded with HTTP {status}: {full_message[:260]}",
             ),
             status_code=429,
         )
@@ -167,7 +261,7 @@ def classify_github_exception(exc: GithubException, stage: str) -> ReviewPipelin
             make_error(
                 "GITHUB_AUTH_OR_SCOPE_ERROR",
                 stage,
-                root_cause=f"GitHub responded with HTTP {status}: {message[:200]}",
+                root_cause=f"GitHub responded with HTTP {status}: {full_message[:260]}",
             ),
             status_code=status,
         )
@@ -178,10 +272,38 @@ def classify_github_exception(exc: GithubException, stage: str) -> ReviewPipelin
                 "GITHUB_AUTH_OR_SCOPE_ERROR",
                 stage,
                 summary="GitHub repository, pull request, or branch was not found.",
-                root_cause=f"GitHub returned HTTP 404 ({message[:160]}). Either the resource does not exist or GITHUB_TOKEN lacks access.",
+                root_cause=f"GitHub returned HTTP 404 ({full_message[:200]}). Either the resource does not exist or GITHUB_TOKEN lacks access.",
                 suggested_fix="Verify owner/repo, PR number or branch name, and confirm GITHUB_TOKEN has access to the repository.",
             ),
             status_code=404,
+        )
+
+    if status == 422:
+        if "own pull request" in lowered or "request changes" in lowered:
+            fix = (
+                "GitHub blocks REQUEST_CHANGES on your own pull request. "
+                "Use a separate bot/reviewer GitHub token, or run with dry_run=true."
+            )
+        elif any(tok in lowered for tok in ("line", "position", "path", "diff", "commit")):
+            fix = (
+                "One or more inline comment lines/paths no longer matched the PR diff. "
+                "Re-run the review to refresh the diff or switch to dry_run=true."
+            )
+        else:
+            fix = (
+                "GitHub rejected the review payload (check whether the PR is closed/locked "
+                "or whether the token owner is the PR author). Try running with dry_run=true."
+            )
+        return ReviewPipelineException(
+            make_error(
+                "INTERNAL_REVIEW_ERROR",
+                stage,
+                summary="GitHub rejected the pull request review (HTTP 422).",
+                root_cause=f"GitHub returned HTTP 422: {full_message[:300]}",
+                suggested_fix=fix,
+                retryable=False,
+            ),
+            status_code=422,
         )
 
     return ReviewPipelineException(
@@ -189,7 +311,7 @@ def classify_github_exception(exc: GithubException, stage: str) -> ReviewPipelin
             "INTERNAL_REVIEW_ERROR",
             stage,
             summary="GitHub API request failed.",
-            root_cause=f"GitHub returned HTTP {status}: {message[:200]}",
+            root_cause=f"GitHub returned HTTP {status}: {full_message[:260]}",
             suggested_fix="Verify repository permissions and try again.",
             retryable=status >= 500,
         ),

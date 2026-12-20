@@ -1,6 +1,5 @@
 """Shared specialist agent runner with token budget enforcement, prompt delimiters, and structured errors."""
 
-from functools import lru_cache
 import json
 import logging
 import re
@@ -10,7 +9,8 @@ from pydantic import ValidationError
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from app.config import get_settings
-from app.errors import ReviewPipelineException, is_groq_rate_limit_or_timeout, make_error
+from app.errors import MissingUserKeyError, ReviewPipelineException, is_groq_rate_limit_or_timeout, make_error
+from app.request_keys import bind_run_keys, get_request_groq_model, require_request_key
 from app.state import AGENT_DEFAULT_CATEGORY, ALLOWED_CATEGORIES, Issue, IssueList, ReviewState
 
 logger = logging.getLogger(__name__)
@@ -86,32 +86,23 @@ def apply_token_budget(
     return kept_files, capped_context, used_tokens, trimmed_files, warnings
 
 
-@lru_cache(maxsize=1)
+def _resolve_active_groq_key() -> str:
+    """Resolve Groq API key strictly from request context (fails closed; never falls back to env)."""
+    return require_request_key("GROQ_API_KEY", stage="agent")
+
+
 def _get_plain_llm() -> ChatGroq:
-    settings = get_settings()
-    if not settings.groq_api_key:
-        raise ReviewPipelineException(
-            make_error(
-                "GROQ_RATE_LIMIT_OR_TIMEOUT",
-                "agent",
-                severity="error",
-                summary="Groq API key is missing.",
-                root_cause="GROQ_API_KEY is not configured in .env.",
-                suggested_fix="Add a valid GROQ_API_KEY to .env and restart the FastAPI server.",
-                retryable=False,
-            ),
-            status_code=500,
-        )
+    """Create a ChatGroq client for the active request key & model without caching globally."""
+    api_key = _resolve_active_groq_key()
     return ChatGroq(
-        model=settings.groq_model,
+        model=get_request_groq_model(),
         temperature=0,
         max_tokens=4096,
-        api_key=settings.groq_api_key,
+        api_key=api_key,
         timeout=30.0,
     )
 
 
-@lru_cache(maxsize=1)
 def _get_structured_llm():
     # Use json_mode instead of function_calling to avoid Groq tool_use_failed / tool 'json' 400 errors
     return _get_plain_llm().bind(response_format={"type": "json_object"})
@@ -444,6 +435,11 @@ def _invoke_with_retry(system_prompt: str, user_prompt: str) -> tuple[IssueList,
 
 def run_specialist_agent(agent_name: str, system_prompt: str, state: ReviewState) -> dict:
     """Run a specialist agent across all token-sized batches so zero selected files are skipped."""
+    with bind_run_keys(state):
+        return _run_specialist_agent_inner(agent_name, system_prompt, state)
+
+
+def _run_specialist_agent_inner(agent_name: str, system_prompt: str, state: ReviewState) -> dict:
     enabled = state.get("enabled_agents")
     if enabled is not None and agent_name not in enabled:
         return {"findings": []}
@@ -502,7 +498,7 @@ def run_specialist_agent(agent_name: str, system_prompt: str, state: ReviewState
                         root_cause=f"Agent '{agent_name}' dropped {len(dropped)} invalid item(s): {detail[:260]}",
                     ).model_dump()
                 )
-        except ReviewPipelineException:
+        except (ReviewPipelineException, MissingUserKeyError):
             raise
         except (ValidationError, ValueError, OutputParserException) as exc:
             err_text = str(exc)

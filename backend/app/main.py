@@ -1,42 +1,154 @@
 """FastAPI backend exposing manual PR review, Full Code Review, token-aware file preview, and SSE streaming."""
 
-from collections import defaultdict, deque
 from collections.abc import Iterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-import hmac
 import json
 import logging
-from threading import Lock
-import time
+from threading import BoundedSemaphore, Lock
 from typing import Literal
+from urllib.parse import urlsplit
 import uuid
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from app.config import get_settings
+from app.auth import SESSION_COOKIE_NAME, get_current_user, router as auth_router
+from app.config import get_settings, validate_startup_config
+from app.db import assert_plain_str, close_db, get_reviews_collection, init_db
 from app.errors import ReviewPipelineException, make_error
-from app.github_client import list_repo_directories, list_repo_pull_requests, list_reviewable_files
+from app.github_client import (
+    list_repo_directories,
+    list_repo_pull_requests,
+    list_reviewable_files,
+)
 from app.graph import AGENTS, full_review_app, review_app
+from app.log_filter import install_secret_redaction_filter
+from app.rate_limit import check_rate_limit, reset_rate_limits
+from app.request_keys import clear_run_keys, load_user_review_keys, register_run_keys, use_user_keys
+from app.settings_routes import router as settings_router
 
+install_secret_redaction_filter()
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Multi-Agent AI Code Reviewer", version="0.4.0")
 
-# Configure CORS from environment allowlist
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Fail fast if required MongoDB/JWT/encryption config is missing; manage shared client."""
+    validate_startup_config()
+    init_db()
+    try:
+        yield
+    finally:
+        close_db()
+
+
+app = FastAPI(title="Code Review Studio API", version="0.5.0", lifespan=lifespan)
+
+# Configure strict CORS allowlist with credentials enabled for httpOnly session cookies
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(get_settings().cors_allowed_origins),
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-API-Key", "Authorization"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
 
-# In-memory store for recent review results (swap for SQLite/PostgreSQL in production)
-REVIEW_STORE: dict[str, dict] = {}
-_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
-_RATE_LOCK = Lock()
+
+def _allowed_origins_set() -> set[str]:
+    return {o.strip().rstrip("/").lower() for o in get_settings().cors_allowed_origins if o.strip()}
+
+
+def _csrf_reject(root_cause: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={
+            "error": make_error(
+                "CSRF_ORIGIN_REJECTED",
+                stage="csrf",
+                root_cause=root_cause,
+            ).model_dump()
+        },
+    )
+
+
+@app.middleware("http")
+async def csrf_origin_check(request: Request, call_next):
+    """Validate Origin/Referer against CORS_ALLOWED_ORIGINS on cookie-authenticated mutations."""
+    if request.method in ("POST", "PUT", "DELETE") and SESSION_COOKIE_NAME in request.cookies:
+        allowed = _allowed_origins_set()
+        origin = request.headers.get("origin")
+        if origin is not None:
+            normalized = origin.strip().rstrip("/").lower()
+            if normalized == "null" or normalized not in allowed:
+                logger.warning("CSRF check rejected Origin=%r on %s %s", origin, request.method, request.url.path)
+                return _csrf_reject("Origin header did not match allowed origins.")
+        else:
+            referer = request.headers.get("referer")
+            if referer is not None:
+                parsed = urlsplit(referer.strip())
+                ref_origin = (
+                    f"{parsed.scheme}://{parsed.netloc}".lower()
+                    if parsed.scheme and parsed.netloc
+                    else ""
+                )
+                if not ref_origin or ref_origin not in allowed:
+                    logger.warning(
+                        "CSRF check rejected Referer=%r on %s %s",
+                        referer,
+                        request.method,
+                        request.url.path,
+                    )
+                    return _csrf_reject("Referer header did not match allowed origins.")
+    return await call_next(request)
+
+app.include_router(auth_router)
+app.include_router(settings_router)
+
+# Global cap on concurrent reviews (default 5) to protect worker threads and memory.
+_REVIEW_SEMAPHORE_LOCK = Lock()
+_REVIEW_SEMAPHORE: BoundedSemaphore | None = None
+_REVIEW_SEMAPHORE_CAPACITY = 0
+
+
+def _get_review_semaphore() -> BoundedSemaphore:
+    global _REVIEW_SEMAPHORE, _REVIEW_SEMAPHORE_CAPACITY
+    capacity = get_settings().max_concurrent_reviews
+    with _REVIEW_SEMAPHORE_LOCK:
+        if _REVIEW_SEMAPHORE is None or _REVIEW_SEMAPHORE_CAPACITY != capacity:
+            _REVIEW_SEMAPHORE = BoundedSemaphore(capacity)
+            _REVIEW_SEMAPHORE_CAPACITY = capacity
+        return _REVIEW_SEMAPHORE
+
+
+def _acquire_review_slot() -> BoundedSemaphore:
+    sem = _get_review_semaphore()
+    if not sem.acquire(blocking=False):
+        raise ReviewPipelineException(
+            make_error(
+                "API_RATE_LIMIT",
+                stage="concurrency",
+                summary="Server is busy running the maximum number of concurrent reviews.",
+                root_cause=f"All {get_settings().max_concurrent_reviews} review slots are currently in use.",
+                suggested_fix="Wait 15 seconds and retry your review.",
+            ),
+            status_code=429,
+            headers={"Retry-After": "15"},
+        )
+    return sem
+
+
+# Kept as a compatibility no-op stub for older tests calling _RATE_BUCKETS.clear()
+class _CompatRateBuckets:
+    def clear(self) -> None:
+        try:
+            reset_rate_limits()
+        except Exception:
+            pass
+
+
+_RATE_BUCKETS = _CompatRateBuckets()
 
 DEFAULT_IGNORE_GLOBS = [
     "node_modules/**",
@@ -94,7 +206,9 @@ class FullReviewRequest(_BaseReviewOptions):
 
     branch: str = Field(default="", max_length=120)
     target_path: str = Field(default="", max_length=250)
-    ignore_globs: list[str] = Field(default_factory=lambda: list(DEFAULT_IGNORE_GLOBS), max_length=30)
+    ignore_globs: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_IGNORE_GLOBS), max_length=30
+    )
     max_files: int | None = Field(default=None, gt=0)
 
     @field_validator("branch")
@@ -124,7 +238,9 @@ class FilePreviewRequest(BaseModel):
     pr_number: int | None = Field(default=None, gt=0)
     branch: str = Field(default="", max_length=120)
     target_path: str = Field(default="", max_length=250)
-    ignore_globs: list[str] = Field(default_factory=lambda: list(DEFAULT_IGNORE_GLOBS), max_length=30)
+    ignore_globs: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_IGNORE_GLOBS), max_length=30
+    )
     token_budget: int | None = Field(default=None, gt=250, le=50000)
 
     @field_validator("branch")
@@ -147,16 +263,21 @@ class FilePreviewRequest(BaseModel):
 
 
 @app.exception_handler(ReviewPipelineException)
-async def handle_pipeline_exception(_request: Request, exc: ReviewPipelineException) -> JSONResponse:
+async def handle_pipeline_exception(
+    _request: Request, exc: ReviewPipelineException
+) -> JSONResponse:
     """Return structured ReviewError JSON without exposing stack traces."""
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": exc.error.model_dump()},
+        headers=exc.headers or None,
     )
 
 
 @app.exception_handler(Exception)
-async def handle_unexpected_exception(_request: Request, exc: Exception) -> JSONResponse:
+async def handle_unexpected_exception(
+    _request: Request, exc: Exception
+) -> JSONResponse:
     """Catch-all handler converting unhandled errors into sanitized ReviewError payloads."""
     logger.exception("Unhandled server error: %s", type(exc).__name__)
     err = make_error(
@@ -167,49 +288,19 @@ async def handle_unexpected_exception(_request: Request, exc: Exception) -> JSON
     return JSONResponse(status_code=500, content={"error": err.model_dump()})
 
 
-def require_api_key(
-    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
-    authorization: str | None = Header(default=None),
-) -> None:
-    """Enforce optional REVIEW_API_KEY on manual and dashboard endpoints."""
-    configured = get_settings().review_api_key
-    if not configured:
-        return
-
-    token = x_api_key
-    if not token and authorization and authorization.lower().startswith("bearer "):
-        token = authorization[7:].strip()
-
-    if not token or not hmac.compare_digest(configured, token):
-        raise ReviewPipelineException(
-            make_error("API_UNAUTHORIZED", stage="auth"),
-            status_code=401,
-        )
+def enforce_rate_limit(user_id: str = Depends(get_current_user)) -> None:
+    """Enforce a per-user MongoDB-backed sliding/fixed-window rate limit."""
+    check_rate_limit(
+        scope="api",
+        identity=user_id,
+        limit=get_settings().rate_limit_per_minute,
+        stage="rate_limit",
+    )
 
 
-def enforce_rate_limit(request: Request) -> None:
-    """Enforce a per-client sliding-window rate limit on manual review requests."""
-    limit = get_settings().rate_limit_per_minute
-    if limit <= 0:
-        return
-
-    client_ip = request.client.host if request.client else "unknown"
-    now = time.monotonic()
-    cutoff = now - 60.0
-
-    with _RATE_LOCK:
-        bucket = _RATE_BUCKETS[client_ip]
-        while bucket and bucket[0] < cutoff:
-            bucket.popleft()
-        if len(bucket) >= limit:
-            raise ReviewPipelineException(
-                make_error("API_RATE_LIMIT", stage="rate_limit"),
-                status_code=429,
-            )
-        bucket.append(now)
-
-
-def _init_progress(mode: str, enabled_agents: list[str] | None, post_to_github: bool) -> tuple[dict, dict]:
+def _init_progress(
+    mode: str, enabled_agents: list[str] | None, post_to_github: bool
+) -> tuple[dict, dict]:
     """Initialize step and per-agent status trackers for UI progress bars."""
     pipeline_steps = {
         "fastapi": "completed",
@@ -217,10 +308,16 @@ def _init_progress(mode: str, enabled_agents: list[str] | None, post_to_github: 
         "agents": "pending",
         "aggregate": "pending",
         "summarize": "pending",
-        "post_review": "skipped" if (mode == "full_code" or not post_to_github) else "pending",
+        "post_review": "skipped"
+        if (mode == "full_code" or not post_to_github)
+        else "pending",
     }
     agent_statuses = {
-        name: ("pending" if (enabled_agents is None or name in enabled_agents) else "skipped")
+        name: (
+            "pending"
+            if (enabled_agents is None or name in enabled_agents)
+            else "skipped"
+        )
         for name in AGENTS
     }
     return pipeline_steps, agent_statuses
@@ -239,7 +336,9 @@ def _advance_progress(
         pipeline_steps["agents"] = "running"
     elif node_name in AGENTS:
         if agent_statuses.get(node_name) != "skipped":
-            agent_statuses[node_name] = "warning" if node_output.get("errors") else "completed"
+            agent_statuses[node_name] = (
+                "warning" if node_output.get("errors") else "completed"
+            )
         if all(st != "pending" for st in agent_statuses.values()):
             pipeline_steps["agents"] = "completed"
             pipeline_steps["aggregate"] = "running"
@@ -269,11 +368,14 @@ def _build_review_record(
     pipeline_steps: dict,
     agent_statuses: dict,
     post_to_github: bool,
+    owner_user_id: str | None = None,
 ) -> dict:
     """Build and persist a normalized review record for PR and Full Code runs."""
     review_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
     record = {
         "id": review_id,
+        "owner_user_id": owner_user_id,
         "mode": mode,
         "repo": initial_state["repo"],
         "pr_number": initial_state.get("pr_number"),
@@ -286,19 +388,31 @@ def _build_review_record(
         "coverage": final_state.get("coverage"),
         "errors": final_state.get("errors", []),
         "token_estimate": final_state.get("token_estimate", 0),
-        "token_budget": final_state.get("token_budget", get_settings().max_pr_token_budget),
+        "token_budget": final_state.get(
+            "token_budget", get_settings().max_pr_token_budget
+        ),
         "batch_count": final_state.get("batch_count", 1),
         "trimmed_files": final_state.get("trimmed_files", []),
-        "files_scanned": final_state.get("files_scanned", len(final_state.get("diff_files", []))),
+        "files_scanned": final_state.get(
+            "files_scanned", len(final_state.get("diff_files", []))
+        ),
         "files_skipped": final_state.get("files_skipped", 0),
         "inline_comment_count": final_state.get("inline_comment_count", 0),
         "summary_only_count": final_state.get("summary_only_count", 0),
         "pipeline_steps": pipeline_steps,
         "agent_statuses": agent_statuses,
         "posted_to_github": post_to_github,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": now.isoformat(),
     }
-    REVIEW_STORE[review_id] = record
+    if owner_user_id:
+        get_reviews_collection().insert_one(
+            {
+                "review_id": review_id,
+                "owner_user_id": assert_plain_str(owner_user_id, "owner_user_id"),
+                "created_at": now,
+                "data": record,
+            }
+        )
     return record
 
 
@@ -355,8 +469,16 @@ def _build_full_review_state(payload: FullReviewRequest) -> dict:
     return state
 
 
-def _run_graph_sync(graph_app, mode: str, initial_state: dict) -> dict:
-    """Execute a compiled LangGraph app synchronously while capturing step/agent metadata."""
+def _run_graph_sync(
+    graph_app,
+    mode: str,
+    initial_state: dict,
+    *,
+    user_keys: dict[str, str] | None = None,
+    owner_user_id: str | None = None,
+    slot_semaphore: BoundedSemaphore | None = None,
+) -> dict:
+    """Execute a compiled LangGraph app synchronously with per-request decrypted keys."""
     post_to_github = bool(initial_state.get("post_to_github", False))
     pipeline_steps, agent_statuses = _init_progress(
         mode,
@@ -365,18 +487,36 @@ def _run_graph_sync(graph_app, mode: str, initial_state: dict) -> dict:
     )
     final_state = dict(initial_state)
 
-    for stream_kind, chunk in graph_app.stream(initial_state, stream_mode=["updates", "values"]):
-        if stream_kind == "updates" and isinstance(chunk, dict):
-            for node_name, node_output in chunk.items():
-                _advance_progress(
-                    pipeline_steps,
-                    agent_statuses,
-                    node_name,
-                    node_output or {},
-                    post_to_github,
-                )
-        elif stream_kind == "values" and isinstance(chunk, dict):
-            final_state = chunk
+    run_id = register_run_keys(user_keys) if user_keys is not None else None
+    run_state = {**initial_state, "_run_key_id": run_id} if run_id else initial_state
+
+    def _exec() -> None:
+        nonlocal final_state
+        for stream_kind, chunk in graph_app.stream(
+            run_state, stream_mode=["updates", "values"]
+        ):
+            if stream_kind == "updates" and isinstance(chunk, dict):
+                for node_name, node_output in chunk.items():
+                    _advance_progress(
+                        pipeline_steps,
+                        agent_statuses,
+                        node_name,
+                        node_output or {},
+                        post_to_github,
+                    )
+            elif stream_kind == "values" and isinstance(chunk, dict):
+                final_state = chunk
+
+    try:
+        if user_keys is not None:
+            with use_user_keys(user_keys):
+                _exec()
+        else:
+            _exec()
+    finally:
+        clear_run_keys(run_id)
+        if slot_semaphore is not None:
+            slot_semaphore.release()
 
     return _build_review_record(
         mode=mode,
@@ -385,6 +525,7 @@ def _run_graph_sync(graph_app, mode: str, initial_state: dict) -> dict:
         pipeline_steps=pipeline_steps,
         agent_statuses=agent_statuses,
         post_to_github=post_to_github,
+        owner_user_id=owner_user_id,
     )
 
 
@@ -392,7 +533,15 @@ def _format_sse(event_name: str, data: dict) -> str:
     return f"event: {event_name}\ndata: {json.dumps(data)}\n\n"
 
 
-def _stream_graph_sse(graph_app, mode: str, initial_state: dict) -> Iterator[str]:
+def _stream_graph_sse(
+    graph_app,
+    mode: str,
+    initial_state: dict,
+    *,
+    user_keys: dict[str, str] | None = None,
+    owner_user_id: str | None = None,
+    slot_semaphore: BoundedSemaphore | None = None,
+) -> Iterator[str]:
     """Yield safe Server-Sent Events for live pipeline steps, final result, or sanitized error."""
     post_to_github = bool(initial_state.get("post_to_github", False))
     pipeline_steps, agent_statuses = _init_progress(
@@ -412,28 +561,42 @@ def _stream_graph_sse(graph_app, mode: str, initial_state: dict) -> Iterator[str
         },
     )
 
+    run_id = register_run_keys(user_keys) if user_keys is not None else None
+    run_state = {**initial_state, "_run_key_id": run_id} if run_id else initial_state
+
     try:
-        for stream_kind, chunk in graph_app.stream(initial_state, stream_mode=["updates", "values"]):
-            if stream_kind == "values" and isinstance(chunk, dict):
-                final_state = chunk
-            elif stream_kind == "updates" and isinstance(chunk, dict):
-                for node_name, node_output in chunk.items():
-                    _advance_progress(
-                        pipeline_steps,
-                        agent_statuses,
-                        node_name,
-                        node_output or {},
-                        post_to_github,
-                    )
-                    yield _format_sse(
-                        "step",
-                        {
-                            "step": node_name,
-                            "pipeline_steps": dict(pipeline_steps),
-                            "agent_statuses": dict(agent_statuses),
-                            "token_estimate": final_state.get("token_estimate", 0),
-                        },
-                    )
+
+        def _iter_events() -> Iterator[str]:
+            nonlocal final_state
+            for stream_kind, chunk in graph_app.stream(
+                run_state, stream_mode=["updates", "values"]
+            ):
+                if stream_kind == "values" and isinstance(chunk, dict):
+                    final_state = chunk
+                elif stream_kind == "updates" and isinstance(chunk, dict):
+                    for node_name, node_output in chunk.items():
+                        _advance_progress(
+                            pipeline_steps,
+                            agent_statuses,
+                            node_name,
+                            node_output or {},
+                            post_to_github,
+                        )
+                        yield _format_sse(
+                            "step",
+                            {
+                                "step": node_name,
+                                "pipeline_steps": dict(pipeline_steps),
+                                "agent_statuses": dict(agent_statuses),
+                                "token_estimate": final_state.get("token_estimate", 0),
+                            },
+                        )
+
+        if user_keys is not None:
+            with use_user_keys(user_keys):
+                yield from _iter_events()
+        else:
+            yield from _iter_events()
 
         record = _build_review_record(
             mode=mode,
@@ -442,6 +605,7 @@ def _stream_graph_sse(graph_app, mode: str, initial_state: dict) -> Iterator[str
             pipeline_steps=pipeline_steps,
             agent_statuses=agent_statuses,
             post_to_github=post_to_github,
+            owner_user_id=owner_user_id,
         )
         yield _format_sse("result", record)
     except ReviewPipelineException as exc:
@@ -454,6 +618,10 @@ def _stream_graph_sse(graph_app, mode: str, initial_state: dict) -> Iterator[str
             root_cause=f"Unexpected {type(exc).__name__} during streamed review.",
         )
         yield _format_sse("error", {"error": err.model_dump()})
+    finally:
+        clear_run_keys(run_id)
+        if slot_semaphore is not None:
+            slot_semaphore.release()
 
 
 def execute_review(
@@ -466,6 +634,9 @@ def execute_review(
     token_budget: int | None = None,
     enabled_agents: list[str] | None = None,
     selected_files: list[str] | None = None,
+    user_keys: dict[str, str] | None = None,
+    owner_user_id: str | None = None,
+    slot_semaphore: BoundedSemaphore | None = None,
 ) -> dict:
     """Invoke the PR Review LangGraph workflow synchronously and store the result."""
     initial_state = _build_pr_state(
@@ -478,13 +649,33 @@ def execute_review(
         enabled_agents=enabled_agents,
         selected_files=selected_files,
     )
-    return _run_graph_sync(review_app, "pr_review", initial_state)
+    return _run_graph_sync(
+        review_app,
+        "pr_review",
+        initial_state,
+        user_keys=user_keys,
+        owner_user_id=owner_user_id,
+        slot_semaphore=slot_semaphore,
+    )
 
 
-def execute_full_review(payload: FullReviewRequest) -> dict:
+def execute_full_review(
+    payload: FullReviewRequest,
+    *,
+    user_keys: dict[str, str] | None = None,
+    owner_user_id: str | None = None,
+    slot_semaphore: BoundedSemaphore | None = None,
+) -> dict:
     """Invoke the Full Code Review workflow synchronously (never posts to GitHub)."""
     initial_state = _build_full_review_state(payload)
-    return _run_graph_sync(full_review_app, "full_code", initial_state)
+    return _run_graph_sync(
+        full_review_app,
+        "full_code",
+        initial_state,
+        user_keys=user_keys,
+        owner_user_id=owner_user_id,
+        slot_semaphore=slot_semaphore,
+    )
 
 
 @app.get("/health")
@@ -518,63 +709,93 @@ class PrSuggestRequest(BaseModel):
 
 @app.post(
     "/prs/suggest",
-    dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+    dependencies=[Depends(enforce_rate_limit)],
 )
-def suggest_prs(payload: PrSuggestRequest) -> dict:
-    """List recent repository pull requests for PR number suggestions."""
-    return list_repo_pull_requests(repo_name=payload.repo)
+def suggest_prs(
+    payload: PrSuggestRequest,
+    user_id: str = Depends(get_current_user),
+) -> dict:
+    """List recent repository pull requests using the logged-in user's GitHub token."""
+    user_keys = load_user_review_keys(user_id, require_groq=False, require_github=True)
+    with use_user_keys(user_keys):
+        return list_repo_pull_requests(repo_name=payload.repo)
 
 
 @app.post(
     "/paths/suggest",
-    dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+    dependencies=[Depends(enforce_rate_limit)],
 )
-def suggest_paths(payload: PathSuggestRequest) -> dict:
-    """List repository directory paths for Target Path suggestions."""
-    return list_repo_directories(repo_name=payload.repo, branch=payload.branch)
+def suggest_paths(
+    payload: PathSuggestRequest,
+    user_id: str = Depends(get_current_user),
+) -> dict:
+    """List repository directory paths using the logged-in user's GitHub token."""
+    user_keys = load_user_review_keys(user_id, require_groq=False, require_github=True)
+    with use_user_keys(user_keys):
+        return list_repo_directories(repo_name=payload.repo, branch=payload.branch)
 
 
 @app.post(
     "/files/preview",
-    dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+    dependencies=[Depends(enforce_rate_limit)],
 )
-def preview_files(payload: FilePreviewRequest) -> dict:
-    """List reviewable PR or repo files with per-file estimated tokens and budget fit."""
-    return list_reviewable_files(
-        repo_name=payload.repo,
-        mode=payload.mode,
-        pr_number=payload.pr_number,
-        branch=payload.branch,
-        target_path=payload.target_path,
-        ignore_globs=payload.ignore_globs,
-        token_budget=payload.token_budget,
-    )
+def preview_files(
+    payload: FilePreviewRequest,
+    user_id: str = Depends(get_current_user),
+) -> dict:
+    """List reviewable PR or repo files using the logged-in user's GitHub token."""
+    user_keys = load_user_review_keys(user_id, require_groq=False, require_github=True)
+    with use_user_keys(user_keys):
+        return list_reviewable_files(
+            repo_name=payload.repo,
+            mode=payload.mode,
+            pr_number=payload.pr_number,
+            branch=payload.branch,
+            target_path=payload.target_path,
+            ignore_globs=payload.ignore_globs,
+            token_budget=payload.token_budget,
+        )
 
 
 @app.post(
     "/review",
-    dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+    dependencies=[Depends(enforce_rate_limit)],
 )
-def trigger_manual_review(payload: ManualReviewRequest) -> dict:
-    """Manually trigger a PR review (defaults to dry_run=True to prevent accidental GitHub posts)."""
-    return execute_review(
-        repo=payload.repo,
-        pr_number=payload.pr_number,
-        post_to_github=not payload.dry_run,
-        include_reviewbot_yml=payload.include_reviewbot_yml,
-        include_contributing_md=payload.include_contributing_md,
-        token_budget=payload.token_budget,
-        enabled_agents=payload.enabled_agents,
-        selected_files=payload.selected_files,
-    )
+def trigger_manual_review(
+    payload: ManualReviewRequest,
+    user_id: str = Depends(get_current_user),
+) -> dict:
+    """Manually trigger a PR review using the logged-in user's encrypted keys."""
+    user_keys = load_user_review_keys(user_id, require_groq=True, require_github=True)
+    sem = _acquire_review_slot()
+    try:
+        return execute_review(
+            repo=payload.repo,
+            pr_number=payload.pr_number,
+            post_to_github=not payload.dry_run,
+            include_reviewbot_yml=payload.include_reviewbot_yml,
+            include_contributing_md=payload.include_contributing_md,
+            token_budget=payload.token_budget,
+            enabled_agents=payload.enabled_agents,
+            selected_files=payload.selected_files,
+            user_keys=user_keys,
+            owner_user_id=user_id,
+        )
+    finally:
+        sem.release()
 
 
 @app.post(
     "/review/stream",
-    dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+    dependencies=[Depends(enforce_rate_limit)],
 )
-def stream_manual_review(payload: ManualReviewRequest) -> StreamingResponse:
-    """Stream live step updates and final PR review result over Server-Sent Events."""
+def stream_manual_review(
+    payload: ManualReviewRequest,
+    user_id: str = Depends(get_current_user),
+) -> StreamingResponse:
+    """Stream live step updates and final PR review result using the logged-in user's keys."""
+    user_keys = load_user_review_keys(user_id, require_groq=True, require_github=True)
+    sem = _acquire_review_slot()
     initial_state = _build_pr_state(
         repo=payload.repo,
         pr_number=payload.pr_number,
@@ -586,7 +807,14 @@ def stream_manual_review(payload: ManualReviewRequest) -> StreamingResponse:
         selected_files=payload.selected_files,
     )
     return StreamingResponse(
-        _stream_graph_sse(review_app, "pr_review", initial_state),
+        _stream_graph_sse(
+            review_app,
+            "pr_review",
+            initial_state,
+            user_keys=user_keys,
+            owner_user_id=user_id,
+            slot_semaphore=sem,
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -594,40 +822,92 @@ def stream_manual_review(payload: ManualReviewRequest) -> StreamingResponse:
 
 @app.post(
     "/full-review",
-    dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+    dependencies=[Depends(enforce_rate_limit)],
 )
-def trigger_full_review(payload: FullReviewRequest) -> dict:
-    """Run a scoped Full Code Review on a branch/path without posting to GitHub."""
-    return execute_full_review(payload)
+def trigger_full_review(
+    payload: FullReviewRequest,
+    user_id: str = Depends(get_current_user),
+) -> dict:
+    """Run a scoped Full Code Review using the logged-in user's keys (never posts to GitHub)."""
+    user_keys = load_user_review_keys(user_id, require_groq=True, require_github=True)
+    sem = _acquire_review_slot()
+    try:
+        return execute_full_review(
+            payload, user_keys=user_keys, owner_user_id=user_id
+        )
+    finally:
+        sem.release()
 
 
 @app.post(
     "/full-review/stream",
-    dependencies=[Depends(require_api_key), Depends(enforce_rate_limit)],
+    dependencies=[Depends(enforce_rate_limit)],
 )
-def stream_full_review(payload: FullReviewRequest) -> StreamingResponse:
-    """Stream live step updates and final Full Code Review result over Server-Sent Events."""
+def stream_full_review(
+    payload: FullReviewRequest,
+    user_id: str = Depends(get_current_user),
+) -> StreamingResponse:
+    """Stream live step updates and final Full Code Review result using the logged-in user's keys."""
+    user_keys = load_user_review_keys(user_id, require_groq=True, require_github=True)
+    sem = _acquire_review_slot()
     initial_state = _build_full_review_state(payload)
     return StreamingResponse(
-        _stream_graph_sse(full_review_app, "full_code", initial_state),
+        _stream_graph_sse(
+            full_review_app,
+            "full_code",
+            initial_state,
+            user_keys=user_keys,
+            owner_user_id=user_id,
+            slot_semaphore=sem,
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
-@app.get("/reviews/{review_id}", dependencies=[Depends(require_api_key)])
-def get_review(review_id: str) -> dict:
-    """Fetch a stored review by ID."""
-    record = REVIEW_STORE.get(review_id)
-    if not record:
+@app.get("/reviews/{review_id}")
+def get_review(
+    review_id: str,
+    user_id: str = Depends(get_current_user),
+) -> dict:
+    """Fetch a stored review belonging strictly to the logged-in user."""
+    try:
+        clean_id = assert_plain_str(review_id, "review_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Review not found") from exc
+    doc = get_reviews_collection().find_one(
+        {"review_id": clean_id, "owner_user_id": user_id},
+        {"_id": 0, "data": 1},
+    )
+    if not doc or not doc.get("data"):
         raise HTTPException(status_code=404, detail="Review not found")
-    return record
+    return doc["data"]
 
 
-@app.get("/reviews", dependencies=[Depends(require_api_key)])
-def list_reviews(repo: str | None = Query(default=None)) -> list[dict]:
-    """List recent reviews, optionally filtered by repository full_name."""
-    records = list(REVIEW_STORE.values())
-    if repo:
-        records = [r for r in records if r["repo"] == repo]
-    return sorted(records, key=lambda r: r["created_at"], reverse=True)
+@app.get("/reviews")
+def list_reviews(
+    repo: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    user_id: str = Depends(get_current_user),
+) -> list[dict]:
+    """List recent reviews belonging strictly to the logged-in user (newest first, capped)."""
+    query: dict = {"owner_user_id": user_id}
+    if repo is not None and repo.strip():
+        try:
+            query["data.repo"] = assert_plain_str(repo, "repo")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid repo filter") from exc
+    cursor = (
+        get_reviews_collection()
+        .find(query, {"_id": 0, "data": 1})
+        .sort([("created_at", -1), ("_id", -1)])
+        .limit(limit)
+    )
+    return [doc["data"] for doc in cursor if doc.get("data")]
+
+
+@app.delete("/reviews")
+def clear_reviews(user_id: str = Depends(get_current_user)) -> dict:
+    """Clear stored review history belonging strictly to the logged-in user."""
+    res = get_reviews_collection().delete_many({"owner_user_id": user_id})
+    return {"cleared": res.deleted_count}

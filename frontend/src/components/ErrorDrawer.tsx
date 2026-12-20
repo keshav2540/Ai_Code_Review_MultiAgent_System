@@ -51,7 +51,12 @@ export function ErrorDrawer({ open, errors, onClose, onRetry }: ErrorDrawerProps
                   {err.code}
                 </span>
                 <span className="step-sub mono">
-                  stage: {err.stage} • {err.retryable ? "retryable" : "action required"}
+                  stage: {err.stage} •{" "}
+                  {err.retryable
+                    ? "retryable"
+                    : err.severity === "error"
+                    ? "action required"
+                    : "warning"}
                 </span>
               </div>
 

@@ -24,6 +24,7 @@ from app.config import get_settings
 from app.github_client import extract_valid_right_lines, fetch_diff, post_review, should_skip_file
 from app.graph import review_app
 from app.main import ManualReviewRequest, _RATE_BUCKETS, app
+from tests.test_helpers import setup_authenticated_client
 
 
 class TestGitHubDiffUtils(unittest.TestCase):
@@ -272,13 +273,13 @@ class TestChunkingBudgetAndAggregation(unittest.TestCase):
                 }
             ],
         }
+        from app.request_keys import use_user_keys
+
         with (
-            patch.dict(os.environ, {"GROQ_API_KEY": "gsk_dummy"}),
+            use_user_keys({"GROQ_API_KEY": "gsk_dummy"}),
             patch("app.agents.aggregator.ChatGroq", side_effect=TimeoutError("429 timed out")),
         ):
-            get_settings.cache_clear()
             result = summarize(state)
-        get_settings.cache_clear()
 
         self.assertIn("REQUEST_CHANGES", result["summary"])
         self.assertIn("SQL injection", result["summary"])
@@ -374,7 +375,11 @@ class TestChunkingBudgetAndAggregation(unittest.TestCase):
 class TestGraphAndApi(unittest.TestCase):
     def setUp(self) -> None:
         _RATE_BUCKETS.clear()
-        self.client = TestClient(app)
+        self.client, self._env_patch = setup_authenticated_client(app)
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        get_settings.cache_clear()
 
     def test_graph_compiled(self) -> None:
         self.assertIsNotNone(review_app)
@@ -399,20 +404,28 @@ class TestGraphAndApi(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.headers.get("access-control-allow-origin"), "http://localhost:5173")
 
-    def test_review_endpoint_api_key_guard(self) -> None:
-        with patch.dict(os.environ, {"REVIEW_API_KEY": "secret-ui-key"}):
-            get_settings.cache_clear()
-            resp = self.client.post(
-                "/review",
-                json={"repo": TEST_REPO, "pr_number": 1},
-            )
-            self.assertEqual(resp.status_code, 401)
+    def test_protected_routes_require_jwt_cookie(self) -> None:
+        unauth_client = TestClient(app)
+        checks = [
+            ("post", "/prs/suggest", {"repo": TEST_REPO}),
+            ("post", "/paths/suggest", {"repo": TEST_REPO}),
+            ("post", "/files/preview", {"repo": TEST_REPO, "mode": "pr_review", "pr_number": 1}),
+            ("post", "/review", {"repo": TEST_REPO, "pr_number": 1}),
+            ("post", "/review/stream", {"repo": TEST_REPO, "pr_number": 1}),
+            ("post", "/full-review", {"repo": TEST_REPO}),
+            ("post", "/full-review/stream", {"repo": TEST_REPO}),
+            ("get", "/reviews/nonexistent", None),
+            ("get", "/reviews", None),
+            ("delete", "/reviews", None),
+        ]
+        for method, path, body in checks:
+            resp = getattr(unauth_client, method)(path, json=body) if body is not None else getattr(unauth_client, method)(path)
+            self.assertEqual(resp.status_code, 401, f"{method.upper()} {path} returned {resp.status_code}")
             self.assertEqual(resp.json()["error"]["code"], "API_UNAUTHORIZED")
-        get_settings.cache_clear()
 
     def test_review_endpoint_rate_limit(self) -> None:
         with (
-            patch.dict(os.environ, {"RATE_LIMIT_PER_MINUTE": "1", "REVIEW_API_KEY": ""}),
+            patch.dict(os.environ, {"RATE_LIMIT_PER_MINUTE": "1"}),
             patch("app.main.execute_review", return_value={"id": "1", "decision": "COMMENT"}),
         ):
             get_settings.cache_clear()
@@ -442,16 +455,11 @@ class TestGraphAndApi(unittest.TestCase):
         mock_gh = MagicMock()
         mock_gh.get_repo.return_value = mock_repo
 
-        with (
-            patch.dict(os.environ, {"REVIEW_API_KEY": ""}),
-            patch("app.github_client._get_github_client", return_value=mock_gh),
-        ):
-            get_settings.cache_clear()
+        with patch("app.github_client._get_github_client", return_value=mock_gh):
             resp = self.client.post(
                 "/files/preview",
                 json={"repo": TEST_REPO, "mode": "pr_review", "pr_number": 2, "token_budget": 400},
             )
-        get_settings.cache_clear()
 
         self.assertEqual(resp.status_code, 200)
         data = resp.json()

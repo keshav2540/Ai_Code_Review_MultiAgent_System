@@ -12,6 +12,7 @@ from app.config import get_settings
 from app.graph import build_full_review_graph, build_review_graph
 from app.main import _RATE_BUCKETS, app
 from app.state import Issue, IssueList
+from tests.test_helpers import setup_authenticated_client
 
 TEST_REPO = "example/sample-repo"
 
@@ -19,7 +20,11 @@ TEST_REPO = "example/sample-repo"
 class TestEndToEndScenarios(unittest.TestCase):
     def setUp(self) -> None:
         _RATE_BUCKETS.clear()
-        self.client = TestClient(app)
+        self.client, self._env_patch = setup_authenticated_client(app)
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        get_settings.cache_clear()
 
     def test_e2e_pr_review_dry_run_and_groq_timeout_fallback(self) -> None:
         mock_pr = MagicMock()
@@ -56,7 +61,7 @@ class TestEndToEndScenarios(unittest.TestCase):
             )
 
         with (
-            patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test", "REVIEW_API_KEY": ""}),
+            patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test"}),
             patch("app.github_client._get_github_client", return_value=mock_gh),
             patch("app.agents.base._invoke_with_retry", side_effect=fake_invoke),
             patch("app.agents.quality._run_llm_issue_pass", return_value=([], [])),
@@ -127,7 +132,6 @@ class TestEndToEndScenarios(unittest.TestCase):
         )
 
         with (
-            patch.dict(os.environ, {"GROQ_API_KEY": "", "REVIEW_API_KEY": ""}),
             patch("app.github_client._get_github_client", return_value=mock_gh),
             patch("app.agents.base._invoke_with_retry", return_value=many_issues),
         ):
@@ -194,7 +198,6 @@ class TestEndToEndScenarios(unittest.TestCase):
         )
 
         with (
-            patch.dict(os.environ, {"GROQ_API_KEY": "", "REVIEW_API_KEY": ""}),
             patch("app.github_client._get_github_client", return_value=mock_gh),
             patch("app.agents.base._invoke_with_retry", return_value=sec_issue),
         ):

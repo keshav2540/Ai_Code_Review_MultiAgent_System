@@ -319,8 +319,14 @@ class TestQualityModules(unittest.TestCase):
             "findings": noisy_findings,
         }
         agg = aggregate(state)
-        with patch.dict(os.environ, {"GROQ_API_KEY": ""}):
-            get_settings.cache_clear()
+        from app.request_keys import use_user_keys
+
+        with (
+            use_user_keys({"GROQ_API_KEY": "gsk_test_only"}),
+            patch("app.agents.quality._get_structured_llm", side_effect=TimeoutError("skip")),
+            patch("app.agents.quality._get_plain_llm", side_effect=TimeoutError("skip")),
+            patch("app.agents.aggregator.ChatGroq", side_effect=TimeoutError("skip")),
+        ):
             verified = fix_verifier_agent({**state, "final_findings": agg["final_findings"]})
             summary_res = summarize(
                 {
@@ -330,7 +336,6 @@ class TestQualityModules(unittest.TestCase):
                     "coverage": compute_coverage(self.diff_files, verified["final_findings"]),
                 }
             )
-        get_settings.cache_clear()
 
         final = verified["final_findings"]
         non_test = [f for f in final if f["category"] != "tests"]
@@ -358,6 +363,25 @@ class TestQualityModules(unittest.TestCase):
         # Summary includes category counts and coverage
         self.assertIn("**Categories:**", summary_res["summary"])
         self.assertIn("**Coverage:**", summary_res["summary"])
+
+    def test_summarize_shows_incomplete_not_clean_when_errors_present(self) -> None:
+        res = summarize(
+            {
+                "final_findings": [],
+                "decision": "COMMENT",
+                "errors": [
+                    {
+                        "code": "INVALID_LLM_SCHEMA",
+                        "stage": "agent:bug_logic",
+                        "severity": "warning",
+                        "summary": "Agent returned invalid JSON.",
+                    }
+                ],
+            }
+        )
+        self.assertIn("INCOMPLETE", res["summary"])
+        self.assertNotIn("No security, bug", res["summary"])
+        self.assertIn("INVALID_LLM_SCHEMA", res["summary"])
 
 
 if __name__ == "__main__":

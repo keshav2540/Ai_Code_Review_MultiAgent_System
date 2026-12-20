@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -8,15 +7,25 @@ import {
   Download,
   FileCode2,
   GitPullRequest,
+  Info,
+  LogOut,
   Moon,
+  Settings,
   ShieldCheck,
   Sun,
+  Trash2,
+  User,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  type AuthUser,
   checkBackendHealth,
+  clearReviewHistory,
   DEFAULT_API_BASE,
+  fetchCurrentUser,
   fetchReviewHistory,
+  logoutUser,
   makeBackendUnreachableError,
   previewFiles,
   type PrSuggestion,
@@ -24,10 +33,12 @@ import {
   suggestPaths,
   suggestPullRequests,
 } from "./api";
+import { AuthPage } from "./components/AuthPage";
 import { ConfigPanel, type ValidationErrors } from "./components/ConfigPanel";
 import { ErrorDrawer } from "./components/ErrorDrawer";
 import { KpiCards } from "./components/KpiCards";
 import { PipelineBar } from "./components/PipelineBar";
+import { SettingsPage } from "./components/SettingsPage";
 import {
   ALL_AGENTS,
   ALL_CATEGORIES,
@@ -77,9 +88,11 @@ export function App() {
       return "dark";
     }
   });
-  const [apiBase, setApiBase] = useState(DEFAULT_API_BASE);
-  const [apiKey, setApiKey] = useState("");
+  const apiBase = DEFAULT_API_BASE;
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [activeView, setActiveView] = useState<"studio" | "settings">("studio");
 
   const [config, setConfig] = useState<ReviewConfig>({
     mode: "pr_review",
@@ -121,7 +134,35 @@ export function App() {
   const [currentRecord, setCurrentRecord] = useState<ReviewRecord | null>(null);
   const [history, setHistory] = useState<ReviewRecord[]>([]);
   const [errors, setErrors] = useState<ReviewError[]>([]);
+  const [notifications, setNotifications] = useState<
+    Array<{ id: string; title: string; message: string }>
+  >([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
+
+  const NOTICE_CODES = useMemo(() => new Set(["REVIEW_EVENT_DOWNGRADED"]), []);
+
+  const pushNotification = (err: ReviewError) => {
+    const id = `${err.code}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setNotifications((prev) => [
+      ...prev.filter((n) => n.title !== err.summary),
+      { id, title: err.summary, message: err.root_cause },
+    ]);
+    window.setTimeout(() => {
+      setNotifications((prev) => prev.filter((n) => n.id !== id));
+    }, 9000);
+  };
+
+  const applyDiagnostics = (items: ReviewError[]) => {
+    const realErrors: ReviewError[] = [];
+    for (const item of items) {
+      if (NOTICE_CODES.has(item.code)) {
+        pushNotification(item);
+      } else {
+        realErrors.push(item);
+      }
+    }
+    setErrors(realErrors);
+  };
   const [activeTab, setActiveTab] = useState<ActiveTab>("findings");
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -137,22 +178,51 @@ export function App() {
   const refreshHealthAndHistory = async () => {
     const ok = await checkBackendHealth(apiBase);
     setBackendOnline(ok);
-    if (ok) {
-      setErrors((prev) => prev.filter((e) => e.code !== "CORS_OR_BACKEND_UNREACHABLE"));
-      const { records } = await fetchReviewHistory(apiBase, apiKey);
-      if (records.length > 0) {
-        setHistory(records);
-        if (!initialHistoryLoadedRef.current) {
-          initialHistoryLoadedRef.current = true;
-          const latest = records[0];
-          setCurrentRecord(latest);
-          setSteps(latest.pipeline_steps);
-          setAgentStatuses(latest.agent_statuses);
-          setLiveTokenEstimate(latest.token_estimate);
-          setErrors(latest.errors || []);
-        }
-      }
+    if (!ok) {
+      setAuthChecking(false);
+      return;
     }
+    setErrors((prev) => prev.filter((e) => e.code !== "CORS_OR_BACKEND_UNREACHABLE"));
+    const meRes = await fetchCurrentUser(apiBase);
+    setAuthChecking(false);
+    if (meRes.offline) {
+      setBackendOnline(false);
+      return;
+    }
+    setAuthUser(meRes.user);
+    if (!meRes.user) {
+      return;
+    }
+    const { records } = await fetchReviewHistory(apiBase);
+    setHistory(records);
+  };
+
+  const handleClearReviews = async () => {
+    abortRef.current?.abort();
+    await clearReviewHistory(apiBase);
+    setCurrentRecord(null);
+    setHistory([]);
+    setErrors([]);
+    setNotifications([]);
+    setExpandedFindings({});
+    setLiveTokenEstimate(0);
+    setSteps(createInitialSteps(config.mode, config.dryRun));
+    setAgentStatuses(createInitialAgents(config.enabledAgents));
+    setSearchQuery("");
+    setSeverityFilter("all");
+    setCategoryFilter("all");
+    setAgentFilter("all");
+  };
+
+  const handleLogout = async () => {
+    await logoutUser(apiBase);
+    setAuthUser(null);
+    setActiveView("studio");
+    setCurrentRecord(null);
+    setHistory([]);
+    setErrors([]);
+    setFilePreview(null);
+    initialHistoryLoadedRef.current = false;
   };
 
   useEffect(() => {
@@ -174,7 +244,7 @@ export function App() {
       void refreshHealthAndHistory();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [backendOnline, apiBase, apiKey]);
+  }, [backendOnline, apiBase]);
 
   const updateConfig = (next: ReviewConfig) => {
     const repoChanged = next.repo !== config.repo;
@@ -268,7 +338,7 @@ export function App() {
     setLoadingPrs(true);
     setPrHint(null);
     setErrors([]);
-    const res = await suggestPullRequests(apiBase, apiKey, trimmedRepo);
+    const res = await suggestPullRequests(apiBase, trimmedRepo);
     setLoadingPrs(false);
     if (res.error) {
       setErrors([res.error]);
@@ -294,7 +364,7 @@ export function App() {
     setLoadingPaths(true);
     setBranchWarning(null);
     setErrors([]);
-    const res = await suggestPaths(apiBase, apiKey, trimmedRepo, config.branch);
+    const res = await suggestPaths(apiBase, trimmedRepo, config.branch);
     setLoadingPaths(false);
     if (res.error) {
       setErrors([res.error]);
@@ -318,7 +388,7 @@ export function App() {
     setLoadingFiles(true);
     setErrors([]);
 
-    const { preview, error } = await previewFiles(apiBase, apiKey, config);
+    const { preview, error } = await previewFiles(apiBase, config);
     setLoadingFiles(false);
 
     if (error || !preview) {
@@ -330,7 +400,7 @@ export function App() {
           error.code === "GITHUB_AUTH_OR_SCOPE_ERROR" &&
           REPO_PATTERN.test(config.repo.trim())
         ) {
-          void suggestPullRequests(apiBase, apiKey, config.repo.trim()).then((prRes) => {
+          void suggestPullRequests(apiBase, config.repo.trim()).then((prRes) => {
             if (!prRes.error) {
               setPrSuggestions(prRes.pulls);
               if (prRes.pulls.length === 0) {
@@ -447,6 +517,7 @@ export function App() {
     setRunning(true);
     setCurrentRecord(null);
     setErrors([]);
+    setNotifications([]);
     setLiveTokenEstimate(0);
     setExpandedFindings({});
     setSteps(createInitialSteps(config.mode, config.dryRun));
@@ -454,7 +525,6 @@ export function App() {
 
     await streamReview(
       apiBase,
-      apiKey,
       config,
       {
         onStep: (evt) => {
@@ -467,11 +537,15 @@ export function App() {
           setSteps(record.pipeline_steps);
           setAgentStatuses(record.agent_statuses);
           setLiveTokenEstimate(record.token_estimate);
-          setErrors(record.errors || []);
+          applyDiagnostics(record.errors || []);
           setHistory((prev) => [record, ...prev.filter((r) => r.id !== record.id)]);
           setBackendOnline(true);
         },
         onError: (err) => {
+          if (NOTICE_CODES.has(err.code)) {
+            pushNotification(err);
+            return;
+          }
           setErrors((prev) => [...prev, err]);
           if (err.code === "CORS_OR_BACKEND_UNREACHABLE") {
             setBackendOnline(false);
@@ -538,41 +612,146 @@ export function App() {
     setDrawerOpen(true);
   };
 
+  if (authChecking) {
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          background: "var(--bg)",
+          color: "var(--muted)",
+        }}
+      >
+        Checking session...
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <AuthPage
+        apiBase={apiBase}
+        theme={theme}
+        backendOffline={backendOnline === false}
+        onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+        onAuthenticated={(user) => {
+          setAuthUser(user);
+          setActiveView("studio");
+          void fetchReviewHistory(apiBase).then(({ records }) => {
+            if (records.length > 0) {
+              setHistory(records);
+            }
+          });
+        }}
+      />
+    );
+  }
+
+  if (activeView === "settings") {
+    return (
+      <div className="studio-shell">
+        <header className="topbar">
+          <div className="brand">
+            <div className="brand-icon">
+              <img src="/code-review.svg" alt="Review Code Studio" />
+            </div>
+            <div>
+              <h1>Review Code Studio</h1>
+              <span>Account Settings • Encrypted Secrets</span>
+            </div>
+          </div>
+          <div className="topbar-right">
+            <button
+              className="secondary-btn icon-only-btn"
+              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+              aria-label="Toggle Light/Dark Theme"
+              title={theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
+            >
+              {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+            </button>
+            <span className="topbar-divider" aria-hidden="true" />
+            <div className="user-group">
+              <span className="user-chip mono" title={`Logged in as ${authUser.user_id}`}>
+                <User size={13} />
+                {authUser.user_id}
+              </span>
+              <button className="secondary-btn" onClick={() => void handleLogout()}>
+                <LogOut size={14} /> Logout
+              </button>
+            </div>
+          </div>
+        </header>
+        <div className="settings-scroll-area">
+          <SettingsPage
+            apiBase={apiBase}
+            userId={authUser.user_id}
+            onBack={() => setActiveView("studio")}
+          />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="studio-shell">
       <header className="topbar">
-        <div className="brand">
-          <div className="brand-icon">
-            <Bot size={20} />
+        <div className="topbar-left">
+          <div className="brand">
+            <div className="brand-icon">
+              <img src="/code-review.svg" alt="Review Code Studio" />
+            </div>
+            <div>
+              <div className="brand-title-row">
+                <h1>Review Code Studio</h1>
+                <button
+                  className="status-pill status-dot-btn"
+                  onClick={openBackendDiagnostics}
+                  aria-label={
+                    backendOnline === null
+                      ? "Checking FastAPI backend"
+                      : backendOnline
+                      ? "Backend online"
+                      : "Backend offline — click for fix steps"
+                  }
+                  title={
+                    backendOnline === null
+                      ? "Checking FastAPI backend..."
+                      : backendOnline
+                      ? "FastAPI backend connected (Online)"
+                      : "Backend offline — click for fix steps"
+                  }
+                >
+                  <span className={`status-dot ${backendOnline ? "ok" : "offline"}`} />
+                </button>
+              </div>
+              <span>LangGraph + Groq</span>
+            </div>
           </div>
-          <div>
-            <h1>ReviewBot Studio</h1>
-            <span>Manual Multi-Agent Code Reviewer • LangGraph + Groq</span>
-          </div>
-        </div>
 
-        <div className="mode-switch" role="tablist" aria-label="Review Mode">
-          <button
-            className={`mode-btn ${config.mode === "pr_review" ? "active" : ""}`}
-            onClick={() => switchMode("pr_review")}
-            disabled={running}
-          >
-            <GitPullRequest size={15} /> PR Review
-          </button>
-          <button
-            className={`mode-btn ${config.mode === "full_code" ? "active" : ""}`}
-            onClick={() => switchMode("full_code")}
-            disabled={running}
-          >
-            <FileCode2 size={15} /> Full Code Review
-          </button>
+          <div className="mode-switch" role="tablist" aria-label="Review Mode">
+            <button
+              className={`mode-btn ${config.mode === "pr_review" ? "active" : ""}`}
+              onClick={() => switchMode("pr_review")}
+              disabled={running}
+            >
+              <GitPullRequest size={14} /> PR Review
+            </button>
+            <button
+              className={`mode-btn ${config.mode === "full_code" ? "active" : ""}`}
+              onClick={() => switchMode("full_code")}
+              disabled={running}
+            >
+              <FileCode2 size={14} /> Full Code
+            </button>
+          </div>
         </div>
 
         <div className="topbar-right">
           {history.length > 0 && (
             <select
-              className="select"
-              style={{ width: "auto", maxWidth: 230 }}
+              className="select topbar-select"
               value={currentRecord?.id ?? ""}
               onChange={(e) => {
                 const found = history.find((item) => item.id === e.target.value);
@@ -581,53 +760,94 @@ export function App() {
                   setSteps(found.pipeline_steps);
                   setAgentStatuses(found.agent_statuses);
                   setLiveTokenEstimate(found.token_estimate);
-                  setErrors(found.errors || []);
+                  applyDiagnostics(found.errors || []);
                 }
               }}
               aria-label="Recent Runs"
             >
               <option value="" disabled>
-                Recent runs ({history.length})
+                Runs ({history.length})
               </option>
-              {history.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.mode === "pr_review" ? `PR #${item.pr_number}` : item.branch || "default"} •{" "}
-                  {item.repo}
-                </option>
-              ))}
+              {history.map((item) => {
+                const repoShort = item.repo.includes("/")
+                  ? item.repo.split("/").pop() || item.repo
+                  : item.repo;
+                const label =
+                  item.mode === "pr_review"
+                    ? `PR #${item.pr_number} · ${repoShort}`
+                    : `${item.branch || "root"} · ${repoShort}`;
+                return (
+                  <option
+                    key={item.id}
+                    value={item.id}
+                    title={`${item.mode === "pr_review" ? `PR #${item.pr_number}` : item.branch || "root"} — ${item.repo}`}
+                  >
+                    {label}
+                  </option>
+                );
+              })}
             </select>
           )}
 
-          <button className="status-pill" onClick={openBackendDiagnostics}>
-            <span className={`status-dot ${backendOnline ? "ok" : "offline"}`} />
-            {backendOnline === null
-              ? "Checking API..."
-              : backendOnline
-              ? "FastAPI Connected"
-              : "Backend Offline (Fix)"}
-          </button>
+          {(history.length > 0 || currentRecord) && (
+            <button
+              className="secondary-btn"
+              onClick={() => void handleClearReviews()}
+              disabled={running}
+              title="Clear old review & history"
+            >
+              <Trash2 size={13} /> Clear
+            </button>
+          )}
 
-          <button className="secondary-btn" onClick={() => setDrawerOpen(true)}>
-            <AlertTriangle size={14} /> Diagnostics ({errors.length})
+          <button
+            className={`secondary-btn ${
+              errors.length > 0 ? "error-btn-active" : "error-btn-idle"
+            }`}
+            onClick={() => setDrawerOpen(true)}
+            title="Open Diagnostics & Error Details"
+          >
+            <AlertTriangle size={14} />
+            <span>Errors ({errors.length})</span>
           </button>
 
           <button
-            className="secondary-btn"
+            className="secondary-btn icon-only-btn"
             onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             aria-label="Toggle Light/Dark Theme"
             title={theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
           >
             {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-            {theme === "dark" ? "Light" : "Dark"}
           </button>
+
+          <span className="topbar-divider" aria-hidden="true" />
+
+          <div className="user-group">
+            <span className="user-chip mono" title={`Logged in as ${authUser.user_id}`}>
+              <User size={13} />
+              {authUser.user_id}
+            </span>
+            <button
+              className="secondary-btn"
+              onClick={() => setActiveView("settings")}
+              title="Account Settings & API Keys"
+            >
+              <Settings size={14} /> Settings
+            </button>
+            <button
+              className="secondary-btn"
+              onClick={() => void handleLogout()}
+              title="Sign out"
+            >
+              <LogOut size={14} /> Logout
+            </button>
+          </div>
         </div>
       </header>
 
       <div className="workspace-grid">
         <ConfigPanel
           config={config}
-          apiBase={apiBase}
-          apiKey={apiKey}
           running={running}
           loadingFiles={loadingFiles}
           loadingPaths={loadingPaths}
@@ -641,8 +861,6 @@ export function App() {
           filePreview={filePreview}
           validationErrors={validationErrors}
           onConfigChange={updateConfig}
-          onApiBaseChange={setApiBase}
-          onApiKeyChange={setApiKey}
           onToggleAgent={toggleAgent}
           onSuggestPrs={() => void handleSuggestPrs()}
           onSuggestPaths={() => void handleSuggestPaths()}
@@ -683,9 +901,20 @@ export function App() {
                   </div>
                 </div>
               </div>
-              <button className="secondary-btn" onClick={() => setDrawerOpen(true)}>
-                Open Error Details Drawer
-              </button>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {errors.some((e) => e.code === "MISSING_USER_SECRET" || e.code === "SECRET_DECRYPTION_FAILED") && (
+                  <button
+                    className="primary-btn"
+                    style={{ width: "auto" }}
+                    onClick={() => setActiveView("settings")}
+                  >
+                    <Settings size={14} /> Open Settings
+                  </button>
+                )}
+                <button className="secondary-btn" onClick={() => setDrawerOpen(true)}>
+                  Open Error Details Drawer
+                </button>
+              </div>
             </div>
           )}
 
@@ -805,7 +1034,15 @@ export function App() {
                   <div className="empty-state">
                     {currentRecord
                       ? currentRecord.findings.length === 0
-                        ? `Clean review — 0 issues detected across ${currentRecord.files_scanned} scanned file(s).`
+                        ? errors.some(
+                            (e) =>
+                              e.severity === "error" ||
+                              e.code === "GROQ_RATE_LIMIT_OR_TIMEOUT" ||
+                              e.code === "INVALID_LLM_SCHEMA" ||
+                              e.code === "INTERNAL_REVIEW_ERROR"
+                          )
+                          ? "Review incomplete — one or more agents failed. Click Errors in the top bar for details."
+                          : `Clean review — 0 issues detected across ${currentRecord.files_scanned} scanned file(s).`
                         : "No findings match the current filter."
                       : "Enter a repository on the left and click Run to inspect findings."}
                   </div>
@@ -991,6 +1228,30 @@ export function App() {
           void handleRunReview();
         }}
       />
+
+      {notifications.length > 0 && (
+        <div className="toast-stack" role="status" aria-live="polite">
+          {notifications.map((note) => (
+            <div key={note.id} className="toast-card">
+              <Info size={16} className="toast-icon" />
+              <div className="toast-body">
+                <strong>{note.title}</strong>
+                <span>{note.message}</span>
+              </div>
+              <button
+                type="button"
+                className="toast-close"
+                aria-label="Dismiss notification"
+                onClick={() =>
+                  setNotifications((prev) => prev.filter((n) => n.id !== note.id))
+                }
+              >
+                <X size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

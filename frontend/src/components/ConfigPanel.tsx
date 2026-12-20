@@ -5,7 +5,6 @@ import {
   FileText,
   Play,
   Sliders,
-  Terminal,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { PrSuggestion } from "../api";
@@ -35,8 +34,6 @@ const COMMON_IGNORE_PATTERNS = [
 
 interface ConfigPanelProps {
   config: ReviewConfig;
-  apiBase: string;
-  apiKey: string;
   running: boolean;
   loadingFiles: boolean;
   loadingPaths: boolean;
@@ -50,8 +47,6 @@ interface ConfigPanelProps {
   filePreview: FilePreviewResponse | null;
   validationErrors: ValidationErrors;
   onConfigChange: (next: ReviewConfig) => void;
-  onApiBaseChange: (value: string) => void;
-  onApiKeyChange: (value: string) => void;
   onToggleAgent: (agent: AgentName) => void;
   onSuggestPrs: () => void;
   onSuggestPaths: () => void;
@@ -66,8 +61,6 @@ interface ConfigPanelProps {
 
 export function ConfigPanel({
   config,
-  apiBase,
-  apiKey,
   running,
   loadingFiles,
   loadingPaths,
@@ -81,8 +74,6 @@ export function ConfigPanel({
   filePreview,
   validationErrors,
   onConfigChange,
-  onApiBaseChange,
-  onApiKeyChange,
   onToggleAgent,
   onSuggestPrs,
   onSuggestPaths,
@@ -340,38 +331,37 @@ export function ConfigPanel({
                 className="input mono"
                 value={config.targetPath}
                 onChange={(e) => onConfigChange({ ...config, targetPath: e.target.value })}
-                placeholder="path (optional)"
+                placeholder="root (leave blank for all files)"
               />
               <datalist id="target-path-suggestions">
+                <option value="" label="root (entire repo)" />
                 {pathSuggestions.map((dir) => (
                   <option key={dir} value={dir} />
                 ))}
               </datalist>
-              {pathSuggestions.length > 0 && (
-                <div className="agent-pills-row" style={{ marginTop: 4 }}>
+              <div className="agent-pills-row" style={{ marginTop: 4 }}>
+                <button
+                  type="button"
+                  className={`agent-pill ${config.targetPath === "" ? "completed" : ""}`}
+                  style={{ cursor: "pointer" }}
+                  onClick={() => onConfigChange({ ...config, targetPath: "" })}
+                >
+                  / (root)
+                </button>
+                {pathSuggestions.slice(0, 12).map((dir) => (
                   <button
+                    key={dir}
                     type="button"
-                    className={`agent-pill ${config.targetPath === "" ? "completed" : ""}`}
+                    className={`agent-pill mono ${
+                      config.targetPath === dir ? "completed" : ""
+                    }`}
                     style={{ cursor: "pointer" }}
-                    onClick={() => onConfigChange({ ...config, targetPath: "" })}
+                    onClick={() => onConfigChange({ ...config, targetPath: dir })}
                   >
-                    / (root)
+                    {dir}
                   </button>
-                  {pathSuggestions.slice(0, 12).map((dir) => (
-                    <button
-                      key={dir}
-                      type="button"
-                      className={`agent-pill mono ${
-                        config.targetPath === dir ? "completed" : ""
-                      }`}
-                      style={{ cursor: "pointer" }}
-                      onClick={() => onConfigChange({ ...config, targetPath: dir })}
-                    >
-                      {dir}
-                    </button>
-                  ))}
-                </div>
-              )}
+                ))}
+              </div>
             </div>
           </>
         )}
@@ -701,34 +691,6 @@ export function ConfigPanel({
           })}
         </div>
       </div>
-
-      <details className="config-group">
-        <summary className="section-title" style={{ cursor: "pointer" }}>
-          <Terminal size={13} /> Backend Connection & API Key
-        </summary>
-        <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
-          <div className="field">
-            <label htmlFor="api-base">FastAPI Base URL</label>
-            <input
-              id="api-base"
-              className="input mono"
-              value={apiBase}
-              onChange={(e) => onApiBaseChange(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="api-key">Optional X-API-Key (REVIEW_API_KEY)</label>
-            <input
-              id="api-key"
-              type="password"
-              className="input mono"
-              value={apiKey}
-              onChange={(e) => onApiKeyChange(e.target.value)}
-              placeholder="Leave blank if unset in backend/.env"
-            />
-          </div>
-        </div>
-      </details>
 
       <button className="primary-btn" onClick={onRunReview} disabled={running}>
         <Play size={16} />

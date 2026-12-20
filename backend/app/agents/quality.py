@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from typing import Any
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from app.agents.base import (
     _get_plain_llm,
@@ -17,6 +18,7 @@ from app.agents.base import (
 from app.config import get_settings
 from app.errors import is_groq_rate_limit_or_timeout, make_error
 from app.prompts import COVERAGE_PROMPT, FIX_VERIFIER_PROMPT, RECHECK_PROMPT
+from app.request_keys import bind_run_keys, require_request_key
 from app.state import ALLOWED_CATEGORIES, AGENT_DEFAULT_CATEGORY, ReviewState, VerifiedFixList
 
 logger = logging.getLogger(__name__)
@@ -599,6 +601,11 @@ def _run_llm_issue_pass(agent_name: str, system_prompt: str, user_prompt: str) -
 
 def coverage_and_recheck_agent(state: ReviewState) -> dict:
     """Verify every function was reviewed, run targeted coverage pass if needed, and execute second-pass recheck."""
+    with bind_run_keys(state):
+        return _coverage_and_recheck_inner(state)
+
+
+def _coverage_and_recheck_inner(state: ReviewState) -> dict:
     diff_files = state.get("diff_files", [])
     existing_findings = list(state.get("findings", []))
     settings = get_settings()
@@ -617,8 +624,9 @@ def coverage_and_recheck_agent(state: ReviewState) -> dict:
     errors: list[dict] = []
     extra_reviewed: dict[str, set[str]] = {}
 
-    if not settings.groq_api_key or not diff_files:
+    if not diff_files:
         return {"coverage": coverage}
+    require_request_key("GROQ_API_KEY", stage="coverage_recheck")
 
     source_map = _build_source_map(diff_files)
 
@@ -737,15 +745,34 @@ def _apply_deterministic_fix_checks(findings: list[dict], diff_files: list[dict]
 
 def fix_verifier_agent(state: ReviewState) -> dict:
     """Verify merged suggested fixes for correctness, name conflicts, and side effects."""
+    with bind_run_keys(state):
+        return _fix_verifier_inner(state)
+
+
+@retry(
+    retry=retry_if_exception(is_groq_rate_limit_or_timeout),
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=1, max=6),
+    reraise=True,
+)
+def _invoke_fix_verifier_llm(messages: list[tuple[str, str]]) -> str:
+    try:
+        resp = _get_structured_llm().invoke(messages)
+    except Exception as exc:
+        if is_groq_rate_limit_or_timeout(exc):
+            raise
+        resp = _get_plain_llm().invoke(messages)
+    return resp.content if isinstance(resp.content, str) else str(resp.content)
+
+
+def _fix_verifier_inner(state: ReviewState) -> dict:
     findings = list(state.get("final_findings", []))
     diff_files = state.get("diff_files", [])
     if not findings:
         return {}
 
     verified = _apply_deterministic_fix_checks(findings, diff_files)
-    settings = get_settings()
-    if not settings.groq_api_key:
-        return {"final_findings": verified}
+    require_request_key("GROQ_API_KEY", stage="fix_verifier")
 
     # Verify non-test findings with LLM against full numbered file context
     candidates = [
@@ -767,11 +794,7 @@ def fix_verifier_agent(state: ReviewState) -> dict:
 
     try:
         messages = [("system", FIX_VERIFIER_PROMPT), ("human", user_prompt)]
-        try:
-            resp = _get_structured_llm().invoke(messages)
-        except Exception:
-            resp = _get_plain_llm().invoke(messages)
-        raw = resp.content if isinstance(resp.content, str) else str(resp.content)
+        raw = _invoke_fix_verifier_llm(messages)
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I).strip()
         if not cleaned:
             return {"final_findings": verified}

@@ -52,9 +52,11 @@ export function PipelineBar({ mode, steps, agentStatuses }: PipelineBarProps) {
           const st = steps[node.key];
           return (
             <div key={node.key} className={`step-card ${st}`}>
+              <span className="step-status-icon" aria-label={st}>
+                <StatusIcon status={st} />
+              </span>
               <div className="step-header">
                 <span>{node.label}</span>
-                <StatusIcon status={st} />
               </div>
               <div className="step-sub">{node.sub}</div>
             </div>

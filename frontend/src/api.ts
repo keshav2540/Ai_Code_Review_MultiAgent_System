@@ -7,7 +7,7 @@ import type {
 } from "./types";
 
 export const DEFAULT_API_BASE =
-  import.meta.env?.VITE_API_BASE_URL || "http://127.0.0.1:8000";
+  import.meta.env?.VITE_API_BASE_URL || "http://localhost:8000";
 
 export function makeBackendUnreachableError(baseUrl: string, detail?: string): ReviewError {
   return {
@@ -20,19 +20,15 @@ export function makeBackendUnreachableError(baseUrl: string, detail?: string): R
       "The FastAPI server is not running, the URL is wrong, or CORS_ALLOWED_ORIGINS blocked the browser origin.",
     suggested_fix:
       "1) Start FastAPI from the backend folder:\n   cd backend && .\\.venv\\Scripts\\uvicorn.exe app.main:app --reload --port 8000\n" +
-      "2) Verify backend/.env includes:\n   CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://[::1]:5173\n" +
-      "3) If REVIEW_API_KEY is set on the backend, enter it in the optional API Key field.",
+      "2) Verify backend/.env includes:\n   CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://[::1]:5173",
     retryable: true,
   };
 }
 
-function buildHeaders(apiKey: string, jsonBody = true): Record<string, string> {
+function buildHeaders(jsonBody = true): Record<string, string> {
   const headers: Record<string, string> = {};
   if (jsonBody) {
     headers["Content-Type"] = "application/json";
-  }
-  if (apiKey.trim()) {
-    headers["X-API-Key"] = apiKey.trim();
   }
   return headers;
 }
@@ -70,6 +66,7 @@ export async function checkBackendHealth(baseUrl: string): Promise<boolean> {
   try {
     const res = await fetch(`${baseUrl.replace(/\/$/, "")}/health`, {
       method: "GET",
+      credentials: "include",
     });
     return res.ok;
   } catch {
@@ -78,14 +75,14 @@ export async function checkBackendHealth(baseUrl: string): Promise<boolean> {
 }
 
 export async function fetchReviewHistory(
-  baseUrl: string,
-  apiKey: string
+  baseUrl: string
 ): Promise<{ records: ReviewRecord[]; error: ReviewError | null }> {
   const cleanBase = baseUrl.replace(/\/$/, "");
   try {
     const res = await fetch(`${cleanBase}/reviews`, {
       method: "GET",
-      headers: buildHeaders(apiKey, false),
+      credentials: "include",
+      headers: buildHeaders(false),
     });
     if (!res.ok) {
       return { records: [], error: await parseErrorResponse(res, cleanBase) };
@@ -103,11 +100,295 @@ export async function fetchReviewHistory(
   }
 }
 
+export async function clearReviewHistory(
+  baseUrl: string
+): Promise<{ cleared: number; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/reviews`, {
+      method: "DELETE",
+      credentials: "include",
+      headers: buildHeaders(false),
+    });
+    if (!res.ok) {
+      return { cleared: 0, error: await parseErrorResponse(res, cleanBase) };
+    }
+    const data = (await res.json()) as { cleared?: number };
+    return { cleared: data.cleared ?? 0, error: null };
+  } catch (err) {
+    return {
+      cleared: 0,
+      error: makeBackendUnreachableError(
+        cleanBase,
+        err instanceof Error ? err.message : "Network error"
+      ),
+    };
+  }
+}
+
 function parseIgnoreGlobs(raw: string): string[] {
   return raw
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+export interface AuthUser {
+  user_id: string;
+  created_at?: string | null;
+}
+
+export interface UserSecretItem {
+  key_name: string;
+  label: string;
+  required: boolean;
+  format_hint: string;
+  description: string;
+  is_saved: boolean;
+  masked_preview: string;
+  updated_at: string | null;
+  decryption_error?: boolean;
+}
+
+export async function fetchCurrentUser(
+  baseUrl: string
+): Promise<{ user: AuthUser | null; offline: boolean }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/auth/me`, {
+      method: "GET",
+      credentials: "include",
+    });
+    if (res.ok) {
+      return { user: (await res.json()) as AuthUser, offline: false };
+    }
+    return { user: null, offline: false };
+  } catch {
+    return { user: null, offline: true };
+  }
+}
+
+export async function loginUser(
+  baseUrl: string,
+  userId: string,
+  password: string
+): Promise<{ user: AuthUser | null; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/auth/login`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: userId.trim(), password }),
+    });
+    if (!res.ok) {
+      return { user: null, error: await parseErrorResponse(res, cleanBase) };
+    }
+    return { user: (await res.json()) as AuthUser, error: null };
+  } catch (err) {
+    return {
+      user: null,
+      error: makeBackendUnreachableError(
+        cleanBase,
+        err instanceof Error ? err.message : "Network error"
+      ),
+    };
+  }
+}
+
+export async function registerUser(
+  baseUrl: string,
+  userId: string,
+  password: string
+): Promise<{ user: AuthUser | null; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/auth/register`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: userId.trim(), password }),
+    });
+    if (!res.ok) {
+      return { user: null, error: await parseErrorResponse(res, cleanBase) };
+    }
+    return { user: (await res.json()) as AuthUser, error: null };
+  } catch (err) {
+    return {
+      user: null,
+      error: makeBackendUnreachableError(
+        cleanBase,
+        err instanceof Error ? err.message : "Network error"
+      ),
+    };
+  }
+}
+
+export async function logoutUser(baseUrl: string): Promise<void> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    await fetch(`${cleanBase}/auth/logout`, {
+      method: "POST",
+      credentials: "include",
+    });
+  } catch {
+    // Ignore network error on logout
+  }
+}
+
+export interface UserPreferences {
+  groq_model: string;
+  effective_groq_model: string;
+  default_groq_model: string;
+  is_custom: boolean;
+  updated_at: string | null;
+}
+
+export async function fetchUserPreferences(
+  baseUrl: string
+): Promise<{ prefs: UserPreferences | null; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/preferences`, {
+      method: "GET",
+      credentials: "include",
+    });
+    if (!res.ok) {
+      return { prefs: null, error: await parseErrorResponse(res, cleanBase) };
+    }
+    return { prefs: (await res.json()) as UserPreferences, error: null };
+  } catch (err) {
+    return {
+      prefs: null,
+      error: makeBackendUnreachableError(
+        cleanBase,
+        err instanceof Error ? err.message : "Network error"
+      ),
+    };
+  }
+}
+
+export async function saveUserPreferences(
+  baseUrl: string,
+  groqModel: string
+): Promise<{ prefs: UserPreferences | null; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/preferences`, {
+      method: "PUT",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ groq_model: groqModel }),
+    });
+    if (!res.ok) {
+      return { prefs: null, error: await parseErrorResponse(res, cleanBase) };
+    }
+    return { prefs: (await res.json()) as UserPreferences, error: null };
+  } catch (err) {
+    return {
+      prefs: null,
+      error: makeBackendUnreachableError(
+        cleanBase,
+        err instanceof Error ? err.message : "Network error"
+      ),
+    };
+  }
+}
+
+export async function fetchUserSecrets(
+  baseUrl: string
+): Promise<{ secrets: UserSecretItem[]; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/secrets`, {
+      method: "GET",
+      credentials: "include",
+    });
+    if (!res.ok) {
+      return { secrets: [], error: await parseErrorResponse(res, cleanBase) };
+    }
+    const data = (await res.json()) as { secrets?: UserSecretItem[] };
+    return { secrets: data.secrets ?? [], error: null };
+  } catch (err) {
+    return {
+      secrets: [],
+      error: makeBackendUnreachableError(
+        cleanBase,
+        err instanceof Error ? err.message : "Network error"
+      ),
+    };
+  }
+}
+
+export async function saveUserSecret(
+  baseUrl: string,
+  keyName: string,
+  value: string
+): Promise<{
+  item: { key_name: string; masked_preview: string; updated_at: string } | null;
+  error: ReviewError | null;
+}> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/secrets`, {
+      method: "PUT",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key_name: keyName, value }),
+    });
+    if (!res.ok) {
+      return { item: null, error: await parseErrorResponse(res, cleanBase) };
+    }
+    return {
+      item: (await res.json()) as {
+        key_name: string;
+        masked_preview: string;
+        updated_at: string;
+      },
+      error: null,
+    };
+  } catch (err) {
+    return {
+      item: null,
+      error: makeBackendUnreachableError(
+        cleanBase,
+        err instanceof Error ? err.message : "Network error"
+      ),
+    };
+  }
+}
+
+export async function testUserSecret(
+  baseUrl: string,
+  keyName: string
+): Promise<{ valid: boolean; detail: string; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/secrets/test`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key_name: keyName }),
+    });
+    if (!res.ok) {
+      return {
+        valid: false,
+        detail: "Test request failed.",
+        error: await parseErrorResponse(res, cleanBase),
+      };
+    }
+    const data = (await res.json()) as { valid: boolean; detail: string };
+    return { valid: data.valid, detail: data.detail, error: null };
+  } catch (err) {
+    return {
+      valid: false,
+      detail: "Network error.",
+      error: makeBackendUnreachableError(
+        cleanBase,
+        err instanceof Error ? err.message : "Network error"
+      ),
+    };
+  }
 }
 
 export interface PrSuggestion {
@@ -124,14 +405,14 @@ export interface SuggestPrsResult {
 
 export async function suggestPullRequests(
   baseUrl: string,
-  apiKey: string,
   repo: string
 ): Promise<SuggestPrsResult> {
   const cleanBase = baseUrl.replace(/\/$/, "");
   try {
     const res = await fetch(`${cleanBase}/prs/suggest`, {
       method: "POST",
-      headers: buildHeaders(apiKey, true),
+      credentials: "include",
+      headers: buildHeaders(true),
       body: JSON.stringify({ repo: repo.trim() }),
     });
     if (!res.ok) {
@@ -161,7 +442,6 @@ export interface SuggestPathsResult {
 
 export async function suggestPaths(
   baseUrl: string,
-  apiKey: string,
   repo: string,
   branch: string
 ): Promise<SuggestPathsResult> {
@@ -169,7 +449,8 @@ export async function suggestPaths(
   try {
     const res = await fetch(`${cleanBase}/paths/suggest`, {
       method: "POST",
-      headers: buildHeaders(apiKey, true),
+      credentials: "include",
+      headers: buildHeaders(true),
       body: JSON.stringify({ repo: repo.trim(), branch: branch.trim() }),
     });
     if (!res.ok) {
@@ -214,7 +495,6 @@ export async function suggestPaths(
 
 export async function previewFiles(
   baseUrl: string,
-  apiKey: string,
   config: ReviewConfig
 ): Promise<{ preview: FilePreviewResponse | null; error: ReviewError | null }> {
   const cleanBase = baseUrl.replace(/\/$/, "");
@@ -238,7 +518,8 @@ export async function previewFiles(
   try {
     const res = await fetch(`${cleanBase}/files/preview`, {
       method: "POST",
-      headers: buildHeaders(apiKey, true),
+      credentials: "include",
+      headers: buildHeaders(true),
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -297,7 +578,6 @@ function buildPayload(config: ReviewConfig): Record<string, unknown> {
 
 export async function streamReview(
   baseUrl: string,
-  apiKey: string,
   config: ReviewConfig,
   callbacks: {
     onStep: (step: StreamStepEvent) => void;
@@ -314,7 +594,8 @@ export async function streamReview(
   try {
     res = await fetch(`${cleanBase}${endpoint}`, {
       method: "POST",
-      headers: buildHeaders(apiKey, true),
+      credentials: "include",
+      headers: buildHeaders(true),
       body: JSON.stringify(buildPayload(config)),
       signal,
     });

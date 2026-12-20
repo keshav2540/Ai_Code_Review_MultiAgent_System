@@ -7,3 +7,8 @@ pydantic>=2
 PyGithub
 httpx
 python-dotenv
+pymongo[srv]
+cryptography
+argon2-cffi
+PyJWT
+mongomock

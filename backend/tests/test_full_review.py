@@ -16,6 +16,7 @@ from app.github_client import fetch_repo_files
 from app.graph import full_review_app
 from app.main import FullReviewRequest, _RATE_BUCKETS, app
 from app.state import Issue, IssueList
+from tests.test_helpers import setup_authenticated_client
 
 TEST_REPO = "example/sample-repo"
 
@@ -23,7 +24,11 @@ TEST_REPO = "example/sample-repo"
 class TestFullCodeReview(unittest.TestCase):
     def setUp(self) -> None:
         _RATE_BUCKETS.clear()
-        self.client = TestClient(app)
+        self.client, self._env_patch = setup_authenticated_client(app)
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        get_settings.cache_clear()
 
     def test_full_review_graph_has_no_post_review_node(self) -> None:
         node_names = set(full_review_app.get_graph().nodes.keys())
@@ -185,15 +190,10 @@ class TestFullCodeReview(unittest.TestCase):
         mock_gh = MagicMock()
         mock_gh.get_repo.return_value = mock_repo
 
-        with (
-            patch.dict(os.environ, {"REVIEW_API_KEY": ""}),
-            patch("app.github_client._get_github_client", return_value=mock_gh),
-        ):
-            get_settings.cache_clear()
+        with patch("app.github_client._get_github_client", return_value=mock_gh):
             resp = self.client.post(
                 "/paths/suggest", json={"repo": TEST_REPO, "branch": "missing-branch"}
             )
-        get_settings.cache_clear()
 
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
@@ -212,13 +212,8 @@ class TestFullCodeReview(unittest.TestCase):
         mock_gh = MagicMock()
         mock_gh.get_repo.return_value = mock_repo
 
-        with (
-            patch.dict(os.environ, {"REVIEW_API_KEY": ""}),
-            patch("app.github_client._get_github_client", return_value=mock_gh),
-        ):
-            get_settings.cache_clear()
+        with patch("app.github_client._get_github_client", return_value=mock_gh):
             resp = self.client.post("/prs/suggest", json={"repo": TEST_REPO})
-        get_settings.cache_clear()
 
         self.assertEqual(resp.status_code, 200)
         pulls = resp.json()["pulls"]
@@ -237,16 +232,11 @@ class TestFullCodeReview(unittest.TestCase):
         mock_gh = MagicMock()
         mock_gh.get_repo.return_value = mock_repo
 
-        with (
-            patch.dict(os.environ, {"REVIEW_API_KEY": ""}),
-            patch("app.github_client._get_github_client", return_value=mock_gh),
-        ):
-            get_settings.cache_clear()
+        with patch("app.github_client._get_github_client", return_value=mock_gh):
             resp = self.client.post(
                 "/files/preview",
                 json={"repo": TEST_REPO, "mode": "pr_review", "pr_number": 99},
             )
-        get_settings.cache_clear()
 
         self.assertEqual(resp.status_code, 404)
         err = resp.json()["error"]
@@ -286,7 +276,6 @@ class TestFullCodeReview(unittest.TestCase):
         )
 
         with (
-            patch.dict(os.environ, {"GROQ_API_KEY": "", "REVIEW_API_KEY": ""}),
             patch("app.graph.fetch_repo_files", return_value=mock_fetch_result),
             patch("app.agents.base._invoke_with_retry", return_value=fake_issue),
             patch("app.github_client.post_review") as mock_post,
@@ -331,11 +320,7 @@ class TestFullCodeReview(unittest.TestCase):
             "files_skipped": 0,
         }
 
-        with (
-            patch.dict(os.environ, {"REVIEW_API_KEY": ""}),
-            patch("app.graph.fetch_repo_files", return_value=mock_fetch_result),
-        ):
-            get_settings.cache_clear()
+        with patch("app.graph.fetch_repo_files", return_value=mock_fetch_result):
             from app.graph import build_full_review_graph
 
             with patch("app.main.full_review_app", build_full_review_graph()):
@@ -343,7 +328,6 @@ class TestFullCodeReview(unittest.TestCase):
                     "/full-review/stream",
                     json={"repo": TEST_REPO, "branch": "main"},
                 )
-        get_settings.cache_clear()
 
         self.assertEqual(resp.status_code, 200)
         body = resp.text
@@ -357,11 +341,7 @@ class TestFullCodeReview(unittest.TestCase):
                 status_code=401,
             )
 
-        with (
-            patch.dict(os.environ, {"REVIEW_API_KEY": ""}),
-            patch("app.graph.fetch_diff", side_effect=failing_fetch),
-        ):
-            get_settings.cache_clear()
+        with patch("app.graph.fetch_diff", side_effect=failing_fetch):
             from app.graph import build_review_graph
 
             with patch("app.main.review_app", build_review_graph()):
@@ -369,7 +349,6 @@ class TestFullCodeReview(unittest.TestCase):
                     "/review/stream",
                     json={"repo": TEST_REPO, "pr_number": 1, "dry_run": True},
                 )
-        get_settings.cache_clear()
 
         self.assertEqual(resp.status_code, 200)
         self.assertIn("event: error", body := resp.text)
