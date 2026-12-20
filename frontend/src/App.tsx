@@ -1167,8 +1167,12 @@ export function App() {
                   <div className="step-header">Function & File Coverage</div>
                   <div className="step-sub">
                     Files reviewed: {currentRecord?.coverage?.files_reviewed ?? currentRecord?.files_scanned ?? 0}
-                    {" • "}Functions: {currentRecord?.coverage?.reviewed_functions ?? 0} /{" "}
-                    {currentRecord?.coverage?.total_functions ?? 0}
+                    {" • "}Functions:{" "}
+                    {currentRecord?.coverage?.status === "n/a"
+                      ? "n/a"
+                      : `${currentRecord?.coverage?.reviewed_functions ?? 0} / ${
+                          currentRecord?.coverage?.total_functions ?? 0
+                        }`}
                     {" • "}Batches: {currentRecord?.coverage?.batches_used ?? currentRecord?.batch_count ?? 1}
                     {" • "}Skipped: {currentRecord?.coverage?.files_skipped ?? currentRecord?.files_skipped ?? 0}
                     {" • "}Truncated: {currentRecord?.coverage?.files_truncated ?? currentRecord?.trimmed_files?.length ?? 0}

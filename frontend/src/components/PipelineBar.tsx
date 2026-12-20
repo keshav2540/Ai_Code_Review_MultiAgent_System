@@ -14,6 +14,7 @@ function StatusIcon({ status }: { status: StepStatus }) {
     case "running":
       return <Loader2 size={14} color="var(--accent)" className="spin" />;
     case "warning":
+    case "partial":
       return <AlertTriangle size={14} color="var(--warning)" />;
     case "failed":
       return <XCircle size={14} color="var(--danger)" />;
@@ -32,7 +33,7 @@ export function PipelineBar({ mode, steps, agentStatuses }: PipelineBarProps) {
       label: mode === "pr_review" ? "[2] fetch_diff" : "[2] fetch_repo_files",
       sub: mode === "pr_review" ? "PR Hunks & Context" : "Scoped Tree & Globs",
     },
-    { key: "agents", label: "5 Parallel Agents", sub: "Numbered Code Fan-Out" },
+    { key: "agents", label: "5 Specialist Agents", sub: "Sequential (TPM-Safe)" },
     { key: "aggregate", label: "[3] aggregate", sub: "Recheck, Merge & Verify" },
     { key: "summarize", label: "[4] summarize", sub: "LLM + Fallback" },
     {

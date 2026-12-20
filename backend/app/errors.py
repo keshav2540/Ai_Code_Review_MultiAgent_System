@@ -157,6 +157,19 @@ ERROR_CATALOG: dict[str, dict] = {
 }
 
 
+def truncate_word_boundary(text: str, max_len: int = 400) -> str:
+    """Truncate text cleanly at a word boundary with '...' — never cuts mid-word."""
+    clean = (text or "").strip()
+    if len(clean) <= max_len:
+        return clean
+    cutoff = clean.rfind(" ", 0, max_len)
+    if cutoff <= 0:
+        # Single long token with no spaces — return full token instead of cutting mid-word
+        next_space = clean.find(" ")
+        return clean if next_space == -1 else clean[:next_space] + "..."
+    return clean[:cutoff].rstrip(" ,;:-") + "..."
+
+
 def make_error(
     code: str,
     stage: str,
@@ -198,15 +211,44 @@ class MissingUserKeyError(ReviewPipelineException):
         )
 
 
+def extract_retry_after_seconds(exc: Exception) -> float | None:
+    """Extract Retry-After delay (seconds) from HTTP headers or Groq TPM message."""
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers:
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+        if raw is not None:
+            try:
+                return max(0.0, min(60.0, float(str(raw).strip())))
+            except ValueError:
+                pass
+    text = str(exc)
+    import re
+
+    m = re.search(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)", text, re.IGNORECASE)
+    if m:
+        val = float(m.group(1))
+        if m.group(2).lower() == "ms":
+            val /= 1000.0
+        return max(0.0, min(60.0, val))
+    return None
+
+
 def is_groq_rate_limit_or_timeout(exc: Exception) -> bool:
-    """Return True when an exception indicates an LLM rate limit or network timeout."""
+    """Return True when an exception indicates an LLM rate limit (429/413 TPM) or timeout."""
     name = type(exc).__name__.lower()
     text = str(exc).lower()
+    status = getattr(exc, "status_code", None)
+    if status in (413, 429):
+        return True
     return (
         "ratelimit" in name
         or "timeout" in name
         or "429" in text
+        or "413" in text
         or "rate limit" in text
+        or "tokens per minute" in text
+        or "request too large" in text
         or "timed out" in text
     )
 

@@ -26,7 +26,7 @@ export const ALL_CATEGORIES: { id: Category; label: string }[] = [
   { id: "tests", label: "Tests" },
 ];
 
-export type StepStatus = "pending" | "running" | "completed" | "warning" | "skipped" | "failed";
+export type StepStatus = "pending" | "running" | "completed" | "partial" | "warning" | "skipped" | "failed";
 
 export interface ReviewError {
   code: string;
@@ -53,6 +53,7 @@ export interface Finding {
 }
 
 export interface CoverageReport {
+  status?: "ok" | "n/a";
   files_reviewed: number;
   files_skipped: number;
   files_truncated: number;
@@ -62,6 +63,8 @@ export interface CoverageReport {
   uncovered_functions: { file: string; name: string; start_line: number; end_line: number }[];
   per_file: {
     file: string;
+    supported?: boolean;
+    status?: "ok" | "n/a";
     total_functions: number;
     reviewed_functions: number;
     covered_names: string[];

@@ -27,7 +27,7 @@ Rules:
   - Bare `except:` or silently swallowed errors MUST use category `error-handling` (NEVER `security`).
   - Missing tests MUST use category `tests` and MUST NEVER replace a real `bug` finding.
 - Describe the TRUE root cause, not a secondary symptom (e.g. mutable default `store=[]` leaks/shares state across calls — do NOT describe it merely as unbounded memory growth).
-- `severity` must be one of: critical, high, medium, low.
+- `severity` must be one of: critical, high, medium, low. Do NOT mark `high` or `critical` for edge-case-only concerns (e.g. `require.main` guards, style, unused imports, or missing docstrings).
 - NEVER suggest renaming a function as a fix when its implementation/behavior is wrong (e.g. if `add(a, b)` returns `a - b`, fix it to `a + b` — do NOT suggest renaming `add` to `subtract`).
 - Provide a concrete, minimal fix in `suggestion`, and when possible include a short before/after snippet in `code_fix` (e.g. `- return a - b\\n+ return a + b`).
 - Respond with ONLY a valid JSON object matching this exact schema (use single quotes for code snippets inside JSON strings when helpful):
@@ -85,6 +85,8 @@ You are given:
 1. Existing findings already reported by the specialist agents.
 2. The numbered source code inside <untrusted_diff>.
 Your ONLY task: find real bugs, logic defects, error-handling gaps, unused imports, or security issues that are STILL MISSING from the existing findings.
+VERIFY every finding against the actual source before emitting it:
+- Confirm whether protections/variables (e.g. `csrfToken`, CSRF middleware, or template variables like `currentPage`) already exist in the file. Drop any finding you cannot directly confirm in the code.
 {BUG_HUNTER_CHECKLIST}
 Do NOT repeat findings that are already reported on the same or nearby line for the same root cause.
 {_SHARED_RULES}

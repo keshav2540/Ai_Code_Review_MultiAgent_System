@@ -3,7 +3,11 @@
 import ast
 import json
 import logging
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from typing import Any
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
@@ -16,7 +20,7 @@ from app.agents.base import (
     format_numbered_patch,
 )
 from app.config import get_settings
-from app.errors import is_groq_rate_limit_or_timeout, make_error
+from app.errors import is_groq_rate_limit_or_timeout, make_error, truncate_word_boundary
 from app.prompts import COVERAGE_PROMPT, FIX_VERIFIER_PROMPT, RECHECK_PROMPT
 from app.request_keys import bind_run_keys, require_request_key
 from app.state import ALLOWED_CATEGORIES, AGENT_DEFAULT_CATEGORY, ReviewState, VerifiedFixList
@@ -94,14 +98,108 @@ def _build_source_map(diff_files: list[dict]) -> dict[str, dict[int, str]]:
     return result
 
 
-def extract_functions(filename: str, line_map: dict[int, str]) -> list[dict[str, Any]]:
-    """Extract function/method definitions with exact start/end line numbers (AST for Python, regex fallback)."""
+_JS_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx")
+_SUPPORTED_COVERAGE_SUFFIXES = (".py",) + _JS_SUFFIXES + (".ejs",)
+_JS_METHOD_RE = re.compile(
+    r"^\s*(?:export\s+default\s+|export\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
+    r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>"
+    r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?function\s*\("
+    r"|^\s*(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:function|\([^)]*\)\s*=>)"
+    r"|^\s*(?:router|app)\.(get|post|put|patch|delete|use)\s*\(\s*['\"]([^'\"]+)['\"]"
+    r"|^\s*(?:static\s+)?(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\)\s*\{"
+)
+_JS_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "else", "return", "function"})
+_EJS_SCRIPTLET_RE = re.compile(r"<%[-_=]?(.*?)%>", re.DOTALL)
+
+
+def is_supported_coverage_file(filename: str) -> bool:
+    """Return True if function/block coverage parsing supports this file type."""
+    return (filename or "").lower().endswith(_SUPPORTED_COVERAGE_SUFFIXES)
+
+
+def _extract_js_functions_tree_sitter(source: str, min_line: int, line_map: dict[int, str]) -> list[dict[str, Any]] | None:
+    """Use tree-sitter-javascript when installed; return None if unavailable."""
+    try:
+        import tree_sitter_javascript as tsjs
+        from tree_sitter import Language, Parser
+    except ImportError:
+        return None
+    try:
+        language = Language(tsjs.language())
+        parser = Parser(language)
+        tree = parser.parse(source.encode("utf-8"))
+        funcs: list[dict[str, Any]] = []
+
+        def _visit(node) -> None:
+            ntype = node.type
+            name: str | None = None
+            if ntype in ("function_declaration", "method_definition"):
+                id_node = node.child_by_field_name("name")
+                if id_node is not None:
+                    name = source[id_node.start_byte : id_node.end_byte].strip()
+            elif ntype == "variable_declarator":
+                val = node.child_by_field_name("value")
+                id_node = node.child_by_field_name("name")
+                if id_node is not None and val is not None and val.type in ("arrow_function", "function_expression"):
+                    name = source[id_node.start_byte : id_node.end_byte].strip()
+            elif ntype == "pair":
+                val = node.child_by_field_name("value")
+                key = node.child_by_field_name("key")
+                if key is not None and val is not None and val.type in ("arrow_function", "function_expression"):
+                    name = source[key.start_byte : key.end_byte].strip().strip("'\"")
+            if name:
+                start_line = node.start_point[0] + 1
+                end_line = node.end_point[0] + 1
+                if start_line >= min_line and start_line in line_map:
+                    funcs.append({"name": name, "start_line": start_line, "end_line": max(start_line, end_line)})
+            for child in node.children:
+                _visit(child)
+
+        _visit(tree.root_node)
+        funcs.sort(key=lambda f: f["start_line"])
+        return funcs
+    except Exception as exc:
+        logger.debug("tree-sitter JS parse failed (%s); using regex fallback", type(exc).__name__)
+        return None
+
+
+def _extract_ejs_blocks(line_map: dict[int, str]) -> list[dict[str, Any]]:
+    """Extract <% ... %> scriptlet blocks with exact start/end line numbers."""
     if not line_map:
+        return []
+    max_line = max(line_map.keys())
+    aligned = [line_map.get(n, "") for n in range(1, max_line + 1)]
+    source = "\n".join(aligned)
+    blocks: list[dict[str, Any]] = []
+    for match in _EJS_SCRIPTLET_RE.finditer(source):
+        start_line = source.count("\n", 0, match.start()) + 1
+        end_line = source.count("\n", 0, match.end()) + 1
+        inner = match.group(1).strip().replace("\n", " ")[:24]
+        if start_line in line_map:
+            blocks.append(
+                {
+                    "name": f"ejs_L{start_line}({inner})" if inner else f"ejs_L{start_line}",
+                    "start_line": start_line,
+                    "end_line": max(start_line, end_line),
+                }
+            )
+    return blocks
+
+
+def extract_functions(filename: str, line_map: dict[int, str]) -> list[dict[str, Any]]:
+    """Extract functions/blocks (AST for Python, tree-sitter+regex for JS, <% %> blocks for EJS)."""
+    if not line_map:
+        return []
+    lower = (filename or "").lower()
+    if not is_supported_coverage_file(lower):
         return []
     max_line = max(line_map.keys())
     min_line = min(line_map.keys())
 
-    if filename.endswith(".py"):
+    if lower.endswith(".ejs"):
+        return _extract_ejs_blocks(line_map)
+
+    if lower.endswith(".py"):
         # Reconstruct code aligned to real line numbers so AST lineno matches file lines exactly
         aligned = [line_map.get(n, "") for n in range(1, max_line + 1)]
         source = "\n".join(aligned)
@@ -124,7 +222,33 @@ def extract_functions(filename: str, line_map: dict[int, str]) -> list[dict[str,
         except SyntaxError:
             logger.debug("AST parse failed for %s (likely partial diff hunk); using regex fallback", filename)
 
-    # Regex fallback for partial Python diffs or non-Python languages
+    if lower.endswith(_JS_SUFFIXES):
+        aligned = [line_map.get(n, "") for n in range(1, max_line + 1)]
+        source = "\n".join(aligned)
+        ts_funcs = _extract_js_functions_tree_sitter(source, min_line, line_map)
+        if ts_funcs is not None:
+            return ts_funcs
+        sorted_lines = sorted(line_map.items())
+        js_found: list[dict[str, Any]] = []
+        for idx, (lineno, code) in enumerate(sorted_lines):
+            m = _JS_METHOD_RE.match(code)
+            if not m:
+                continue
+            if m.group(5) and m.group(6):
+                name = f"{m.group(5).upper()} {m.group(6)}"
+            else:
+                name = m.group(1) or m.group(2) or m.group(3) or m.group(4) or m.group(7)
+                if not name or name in _JS_KEYWORDS:
+                    continue
+            end_line = sorted_lines[idx + 1][0] - 1 if idx + 1 < len(sorted_lines) else max_line
+            js_found.append({"name": name, "start_line": lineno, "end_line": max(lineno, end_line)})
+        for i in range(len(js_found) - 1):
+            js_found[i]["end_line"] = max(js_found[i]["start_line"], js_found[i + 1]["start_line"] - 1)
+        if js_found:
+            js_found[-1]["end_line"] = max_line
+        return js_found
+
+    # Regex fallback for partial Python diffs
     sorted_lines = sorted(line_map.items())
     found: list[dict[str, Any]] = []
     for idx, (lineno, code) in enumerate(sorted_lines):
@@ -136,7 +260,6 @@ def extract_functions(filename: str, line_map: dict[int, str]) -> list[dict[str,
             continue
         end_line = sorted_lines[idx + 1][0] - 1 if idx + 1 < len(sorted_lines) else max_line
         found.append({"name": name, "start_line": lineno, "end_line": max(lineno, end_line)})
-    # Refine end_line based on next function start
     for i in range(len(found) - 1):
         found[i]["end_line"] = max(found[i]["start_line"], found[i + 1]["start_line"] - 1)
     if found:
@@ -161,11 +284,26 @@ def compute_coverage(
 
     total_functions = 0
     reviewed_functions = 0
+    supported_files = 0
     per_file: list[dict[str, Any]] = []
     uncovered_by_file: dict[str, list[dict[str, Any]]] = {}
 
     for item in diff_files:
         fname = item.get("filename", "")
+        if not is_supported_coverage_file(fname):
+            per_file.append(
+                {
+                    "file": fname,
+                    "supported": False,
+                    "status": "n/a",
+                    "total_functions": 0,
+                    "reviewed_functions": 0,
+                    "covered_names": [],
+                    "uncovered_names": [],
+                }
+            )
+            continue
+        supported_files += 1
         line_map = source_map.get(fname, {})
         funcs = extract_functions(fname, line_map)
         file_findings = findings_by_file.get(fname, [])
@@ -194,6 +332,8 @@ def compute_coverage(
         per_file.append(
             {
                 "file": fname,
+                "supported": True,
+                "status": "ok" if funcs else "n/a",
                 "total_functions": len(funcs),
                 "reviewed_functions": len(covered_names),
                 "covered_names": covered_names,
@@ -201,7 +341,9 @@ def compute_coverage(
             }
         )
 
+    cov_status = "ok" if (supported_files > 0 and total_functions > 0) else "n/a"
     return {
+        "status": cov_status,
         "files_reviewed": len(diff_files),
         "files_skipped": files_skipped,
         "files_truncated": len(trimmed_files or []),
@@ -563,6 +705,23 @@ def consolidate_test_findings(findings: list[dict]) -> list[dict]:
     return non_test + consolidated_tests
 
 
+_CATEGORY_TO_AGENT: dict[str, str] = {
+    "security": "security",
+    "bug": "bug_logic",
+    "error-handling": "bug_logic",
+    "performance": "performance",
+    "style": "style",
+    "tests": "tests",
+}
+
+
+def resolve_original_agent(agent_name: str, category: str) -> str:
+    """Map synthetic 'recheck'/'coverage_pass' tags to the original specialist agent."""
+    if agent_name in ("recheck", "coverage_pass"):
+        return _CATEGORY_TO_AGENT.get(category, "bug_logic")
+    return agent_name
+
+
 def _run_llm_issue_pass(agent_name: str, system_prompt: str, user_prompt: str) -> tuple[list[dict], list[dict]]:
     """Run a single structured-JSON LLM pass and return (findings, errors)."""
     try:
@@ -574,7 +733,8 @@ def _run_llm_issue_pass(agent_name: str, system_prompt: str, user_prompt: str) -
             payload = issue.model_dump()
             if not payload.get("category"):
                 payload["category"] = default_category
-            out.append({"agent": agent_name, **payload})
+            effective_agent = resolve_original_agent(agent_name, payload["category"])
+            out.append({"agent": effective_agent, **payload})
         errs: list[dict] = []
         if dropped:
             errs.append(
@@ -586,7 +746,12 @@ def _run_llm_issue_pass(agent_name: str, system_prompt: str, user_prompt: str) -
             )
         return out, errs
     except Exception as exc:
-        logger.warning("Quality pass '%s' failed (%s): %s", agent_name, type(exc).__name__, str(exc)[:160])
+        logger.warning(
+            "Quality pass '%s' failed (%s): %s",
+            agent_name,
+            type(exc).__name__,
+            truncate_word_boundary(str(exc), 240),
+        )
         code = "GROQ_RATE_LIMIT_OR_TIMEOUT" if is_groq_rate_limit_or_timeout(exc) else "INTERNAL_REVIEW_ERROR"
         return [], [
             make_error(
@@ -594,7 +759,7 @@ def _run_llm_issue_pass(agent_name: str, system_prompt: str, user_prompt: str) -
                 stage=f"agent:{agent_name}",
                 severity="warning",
                 summary=f"Optional quality pass '{agent_name}' did not complete.",
-                root_cause=f"{type(exc).__name__}: {str(exc)[:180]}",
+                root_cause=f"{type(exc).__name__}: {truncate_word_boundary(str(exc), 400)}",
             ).model_dump()
         ]
 
@@ -765,13 +930,272 @@ def _invoke_fix_verifier_llm(messages: list[tuple[str, str]]) -> str:
     return resp.content if isinstance(resp.content, str) else str(resp.content)
 
 
+_EDGE_CASE_HIGH_RE = re.compile(
+    r"\brequire\.main\b|if\s*\(\s*require\.main|missing\s+jsdoc|missing\s+docstring|"
+    r"\bconsole\.log\b|unused\s+import|unused\s+variable|naming\s+convention",
+    re.IGNORECASE,
+)
+_MISSING_SYMBOL_RE = re.compile(
+    r"\b(?:missing|no|lacks?|not\s+passed|never\s+passed)\s+(?:a\s+|the\s+)?`?([A-Za-z_][A-Za-z0-9_]{2,40})`?",
+    re.IGNORECASE,
+)
+_CSRF_PRESENT_RE = re.compile(
+    r"\b(?:csrfToken|csrf_token|csurf|csrfProtection|validateCsrf|X-CSRF-Token|csrf)\b",
+    re.IGNORECASE,
+)
+_PATCH_IGNORE_TOKENS = frozenset(
+    {"error", "check", "guard", "validation", "handling", "test", "tests", "else", "try", "catch", "auth", "input", "type", "null", "none", "return", "value", "timeout", "limit", "index", "logging", "comment", "comments"}
+)
+
+
+def downgrade_edge_case_severity(findings: list[dict]) -> list[dict]:
+    """Never mark edge-case-only issues (like require.main or style/unused) as high/critical."""
+    out: list[dict] = []
+    for f in findings:
+        item = dict(f)
+        sev = str(item.get("severity", "low")).lower()
+        text = f"{item.get('message', '')} {item.get('suggestion', '')}"
+        if sev in ("critical", "high") and _EDGE_CASE_HIGH_RE.search(text):
+            cat = str(item.get("category", "")).lower()
+            item["severity"] = "low" if cat in ("style", "tests") or "unused" in text.lower() else "medium"
+        out.append(item)
+    return out
+
+
+def verify_findings_against_source(findings: list[dict], diff_files: list[dict]) -> list[dict]:
+    """Drop unconfirmed 'missing X' / 'no csrf' findings when X is visibly present in source."""
+    if not diff_files:
+        return findings
+    source_map = _build_source_map(diff_files)
+    full_text_by_file = {
+        fname: "\n".join(lmap[k] for k in sorted(lmap))
+        for fname, lmap in source_map.items()
+    }
+    kept: list[dict] = []
+    for f in findings:
+        fname = f.get("file", "")
+        src = full_text_by_file.get(fname, "")
+        msg = f.get("message", "")
+        if not src:
+            kept.append(f)
+            continue
+
+        lower_msg = msg.lower()
+        # Drop unconfirmed "missing CSRF" when CSRF token/middleware exists in the file
+        if ("csrf" in lower_msg) and any(
+            kw in lower_msg for kw in ("missing csrf", "no csrf", "lack csrf", "lacks csrf", "without csrf")
+        ):
+            if _CSRF_PRESENT_RE.search(src):
+                logger.info("Dropped unconfirmed CSRF finding in %s: CSRF token/middleware exists in source", fname)
+                continue
+
+        # Drop unconfirmed "currentPage not passed" when currentPage is explicitly passed/defined
+        if "currentpage" in lower_msg and any(
+            kw in lower_msg for kw in ("not passed", "missing", "never passed", "undefined")
+        ):
+            if re.search(r"\bcurrentPage\s*[:=]", src):
+                logger.info("Dropped unconfirmed currentPage finding in %s: already defined/passed in source", fname)
+                continue
+
+        # Generic conservative check for backticked missing/not-passed identifiers
+        m = _MISSING_SYMBOL_RE.search(msg)
+        if m:
+            ident = m.group(1)
+            if (
+                ident.lower() not in _PATCH_IGNORE_TOKENS
+                and f"`{ident}`" in msg
+                and re.search(
+                    rf"(?:\b(?:const|let|var|function|def)\s+{re.escape(ident)}\b|\b{re.escape(ident)}\s*[:=])",
+                    src,
+                )
+            ):
+                logger.info("Dropped unconfirmed finding in %s: '%s' already present in source", fname, ident)
+                continue
+
+        kept.append(f)
+    return kept
+
+
+def _parse_code_fix_lines(code_fix: str) -> tuple[list[str], list[str]]:
+    """Split a unified-style code_fix snippet into (removed_lines, added_lines)."""
+    removed: list[str] = []
+    added: list[str] = []
+    for raw in (code_fix or "").splitlines():
+        if raw.startswith("---") or raw.startswith("+++"):
+            continue
+        if raw.startswith("-"):
+            removed.append(raw[1:].lstrip(" ") if raw.startswith("- ") else raw[1:])
+        elif raw.startswith("+"):
+            added.append(raw[1:].lstrip(" ") if raw.startswith("+ ") else raw[1:])
+    return removed, added
+
+
+def _apply_patch_to_lines(line_map: dict[int, str], line_no: int, code_fix: str) -> str | None:
+    """Apply a simple -/+ code_fix to a temp copy of line_map; return patched source or None if unapplicable."""
+    if not line_map:
+        return None
+    max_line = max(line_map.keys())
+    lines = [line_map.get(n, "") for n in range(1, max_line + 1)]
+    removed, added = _parse_code_fix_lines(code_fix)
+    if not added and not removed:
+        return None
+
+    idx = max(0, min(len(lines) - 1, line_no - 1))
+    if removed:
+        first_norm = removed[0].strip()
+        match_idx: int | None = None
+        for offset in range(0, 6):
+            for cand in (idx + offset, idx - offset):
+                if 0 <= cand < len(lines) and lines[cand].strip() == first_norm:
+                    match_idx = cand
+                    break
+            if match_idx is not None:
+                break
+        if match_idx is None:
+            return None
+        end_idx = min(len(lines), match_idx + len(removed))
+        lines[match_idx:end_idx] = added
+    else:
+        lines.insert(idx + 1, "\n".join(added))
+    return "\n".join(lines)
+
+
+def _node_syntax_check(source: str, suffix: str = ".js") -> tuple[bool, str]:
+    """Run `node --check` on a temporary file (never executes code)."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return True, ""
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=suffix, encoding="utf-8", delete=False) as tmp:
+            tmp.write(source)
+            tmp_path = tmp.name
+        proc = subprocess.run(
+            [node_bin, "--check", tmp_path],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return True, ""
+        err_line = (proc.stderr or proc.stdout or "JavaScript syntax error").strip().splitlines()
+        return False, err_line[0] if err_line else "JavaScript syntax error"
+    except Exception as exc:
+        logger.debug("node --check skipped: %s", type(exc).__name__)
+        return True, ""
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def validate_code_fix_patch(
+    filename: str,
+    line_map: dict[int, str],
+    line_no: int,
+    code_fix: str,
+) -> tuple[bool, str]:
+    """Validate a proposed code_fix against a temp copy (.js via node --check, .ejs tag/scriptlet check, .py via ast)."""
+    if not (code_fix or "").strip():
+        return True, ""
+    lower = (filename or "").lower()
+    removed, added = _parse_code_fix_lines(code_fix)
+    if not added and not removed:
+        return True, ""
+
+    patched = _apply_patch_to_lines(line_map, line_no, code_fix)
+    if patched is None:
+        # Cannot apply cleanly onto file lines -> flag for manual review, do not falsely pretend valid
+        return False, "Patch context did not match target lines."
+
+    if lower.endswith((".js", ".mjs", ".cjs")):
+        return _node_syntax_check(patched, suffix=".js")
+
+    if lower.endswith(".ejs"):
+        opens = patched.count("<%")
+        closes = patched.count("%>")
+        if opens != closes:
+            return False, f"Unbalanced EJS tags (<%: {opens}, %>: {closes})."
+        # Build a lightweight JS syntax test from scriptlet output/code blocks
+        chunks: list[str] = []
+        for m in re.finditer(r"<%([-_=]?)(.*?)%>", patched, re.DOTALL):
+            mode, body = m.group(1), m.group(2).strip()
+            if not body or m.group(0).startswith("<%#"):
+                continue
+            if mode in ("=", "-"):
+                chunks.append(f"__ejs_out({body});")
+            else:
+                chunks.append(body)
+        if chunks:
+            js_test = "async function __ejs_tpl() {\n" + "\n".join(chunks) + "\n}\n"
+            return _node_syntax_check(js_test, suffix=".js")
+        return True, ""
+
+    if lower.endswith(".py"):
+        try:
+            ast.parse(patched)
+            return True, ""
+        except SyntaxError as exc:
+            return False, f"Python SyntaxError at line {exc.lineno}: {exc.msg}"
+
+    return True, ""
+
+
+def reject_conflicting_patches(findings: list[dict], diff_files: list[dict]) -> list[dict]:
+    """Drop conflicting code_fix patches targeting the same file & function (or overlapping lines)."""
+    source_map = _build_source_map(diff_files)
+    funcs_by_file = {
+        fname: extract_functions(fname, lmap) for fname, lmap in source_map.items()
+    }
+    claimed: dict[tuple[str, str], list[set[str]]] = {}
+    out: list[dict] = []
+
+    def _scope_key(fname: str, line_no: int) -> tuple[str, str]:
+        for fn in funcs_by_file.get(fname, []):
+            if fn["start_line"] <= line_no <= fn["end_line"]:
+                return (fname, f"fn:{fn['name']}")
+        return (fname, f"band:{line_no // 5}")
+
+    for f in findings:
+        item = dict(f)
+        fix = (item.get("code_fix") or "").strip()
+        if not fix:
+            out.append(item)
+            continue
+        key = _scope_key(item.get("file", ""), int(item.get("line", 0)))
+        removed, _added = _parse_code_fix_lines(fix)
+        norm_removed = {r.strip() for r in removed if r.strip()}
+        prev_list = claimed.get(key, [])
+        # Conflict if another accepted patch already targets the same function/band with overlapping removed lines
+        # or if multiple patches rewrite the exact same function block
+        if prev_list and any(
+            (not norm_removed) or (not p) or bool(norm_removed & p)
+            for p in prev_list
+        ):
+            item["code_fix"] = ""
+            item["fix_needs_review"] = True
+            note = "Patch dropped because it conflicts with another patch on the same file/function."
+            if note not in item.get("suggestion", ""):
+                item["suggestion"] = f"{item.get('suggestion', '').strip()} ({note})".strip()
+        else:
+            claimed.setdefault(key, []).append(norm_removed)
+        out.append(item)
+    return out
+
+
 def _fix_verifier_inner(state: ReviewState) -> dict:
     findings = list(state.get("final_findings", []))
     diff_files = state.get("diff_files", [])
     if not findings:
         return {}
 
+    source_map = _build_source_map(diff_files)
     verified = _apply_deterministic_fix_checks(findings, diff_files)
+    verified = verify_findings_against_source(verified, diff_files)
+    verified = downgrade_edge_case_severity(verified)
     require_request_key("GROQ_API_KEY", stage="fix_verifier")
 
     # Verify non-test findings with LLM against full numbered file context
@@ -780,41 +1204,54 @@ def _fix_verifier_inner(state: ReviewState) -> dict:
         for idx, f in enumerate(verified)
         if f.get("category") != "tests"
     ]
-    if not candidates:
-        return {"final_findings": verified}
+    if candidates:
+        files_blob = "\n\n".join(
+            f"FILE: {item['filename']}\n{format_numbered_patch(item.get('patch') or '')}"
+            for item in diff_files[:5]
+        )
+        user_prompt = (
+            f"<untrusted_file>\n{files_blob[:12000]}\n</untrusted_file>\n\n"
+            f"<untrusted_findings>\n{json.dumps(candidates, indent=2)}\n</untrusted_findings>"
+        )
 
-    files_blob = "\n\n".join(
-        f"FILE: {item['filename']}\n{format_numbered_patch(item.get('patch') or '')}"
-        for item in diff_files[:5]
-    )
-    user_prompt = (
-        f"<untrusted_file>\n{files_blob[:12000]}\n</untrusted_file>\n\n"
-        f"<untrusted_findings>\n{json.dumps(candidates, indent=2)}\n</untrusted_findings>"
-    )
+        try:
+            messages = [("system", FIX_VERIFIER_PROMPT), ("human", user_prompt)]
+            raw = _invoke_fix_verifier_llm(messages)
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I).strip()
+            if cleaned:
+                start, end = cleaned.find("{"), cleaned.rfind("}")
+                if start != -1 and end > start:
+                    parsed = VerifiedFixList.model_validate(json.loads(cleaned[start : end + 1], strict=False))
+                    for decision in parsed.fixes:
+                        if 0 <= decision.index < len(verified):
+                            target = verified[decision.index]
+                            if not decision.valid:
+                                if decision.rewritten_suggestion.strip():
+                                    target["suggestion"] = decision.rewritten_suggestion.strip()
+                                if decision.rewritten_code_fix.strip():
+                                    target["code_fix"] = decision.rewritten_code_fix.strip()
+                                if decision.fix_needs_review:
+                                    target["fix_needs_review"] = True
+                            elif decision.fix_needs_review:
+                                target["fix_needs_review"] = True
+        except Exception as exc:
+            logger.warning("Fix verifier LLM skipped (%s); deterministic checks retained.", type(exc).__name__)
 
-    try:
-        messages = [("system", FIX_VERIFIER_PROMPT), ("human", user_prompt)]
-        raw = _invoke_fix_verifier_llm(messages)
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I).strip()
-        if not cleaned:
-            return {"final_findings": verified}
-        start, end = cleaned.find("{"), cleaned.rfind("}")
-        if start == -1 or end <= start:
-            return {"final_findings": verified}
-        parsed = VerifiedFixList.model_validate(json.loads(cleaned[start : end + 1], strict=False))
-        for decision in parsed.fixes:
-            if 0 <= decision.index < len(verified):
-                target = verified[decision.index]
-                if not decision.valid:
-                    if decision.rewritten_suggestion.strip():
-                        target["suggestion"] = decision.rewritten_suggestion.strip()
-                    if decision.rewritten_code_fix.strip():
-                        target["code_fix"] = decision.rewritten_code_fix.strip()
-                    if decision.fix_needs_review:
-                        target["fix_needs_review"] = True
-                elif decision.fix_needs_review:
-                    target["fix_needs_review"] = True
-    except Exception as exc:
-        logger.warning("Fix verifier LLM skipped (%s); deterministic checks retained.", type(exc).__name__)
+    # Final patch syntax & conflict validation before returning fixes to UI/GitHub
+    for item in verified:
+        fix = (item.get("code_fix") or "").strip()
+        if not fix:
+            continue
+        ok, err_reason = validate_code_fix_patch(
+            item.get("file", ""),
+            source_map.get(item.get("file", ""), {}),
+            int(item.get("line", 1)),
+            fix,
+        )
+        if not ok:
+            item["code_fix"] = ""
+            item["fix_needs_review"] = True
+            logger.info("Dropped invalid code_fix for %s:%s (%s)", item.get("file"), item.get("line"), err_reason)
 
+    verified = reject_conflicting_patches(verified, diff_files)
     return {"final_findings": verified}

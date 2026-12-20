@@ -22,18 +22,20 @@ AGENTS = {
 
 
 def _wire_shared_pipeline(graph: StateGraph, fetch_node_name: str) -> None:
-    """Wire fetch -> 5 parallel specialist agents -> coverage/recheck -> aggregate -> fix_verifier -> summarize."""
+    """Wire fetch -> sequential specialist agents (prevents Groq TPM 413 bursts) -> coverage/recheck -> aggregate -> fix_verifier -> summarize."""
     graph.add_node("coverage_recheck", coverage_and_recheck_agent)
     graph.add_node("aggregate", aggregate)
     graph.add_node("fix_verifier", fix_verifier_agent)
     graph.add_node("summarize", summarize)
 
+    prev = fetch_node_name
     for name, fn in AGENTS.items():
         graph.add_node(name, fn)
-        graph.add_edge(fetch_node_name, name)
-        graph.add_edge(name, "coverage_recheck")
+        graph.add_edge(prev, name)
+        prev = name
 
     graph.add_edge(START, fetch_node_name)
+    graph.add_edge(prev, "coverage_recheck")
     graph.add_edge("coverage_recheck", "aggregate")
     graph.add_edge("aggregate", "fix_verifier")
     graph.add_edge("fix_verifier", "summarize")

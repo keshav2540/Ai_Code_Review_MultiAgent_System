@@ -2,19 +2,84 @@
 
 import json
 import logging
+import os
+from pathlib import PurePosixPath
+import random
 import re
+from threading import BoundedSemaphore
+import time
 from langchain_core.exceptions import OutputParserException
 from langchain_groq import ChatGroq
 from pydantic import ValidationError
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from app.config import get_settings
-from app.errors import MissingUserKeyError, ReviewPipelineException, is_groq_rate_limit_or_timeout, make_error
+from app.errors import (
+    MissingUserKeyError,
+    ReviewPipelineException,
+    extract_retry_after_seconds,
+    is_groq_rate_limit_or_timeout,
+    make_error,
+    truncate_word_boundary,
+)
 from app.request_keys import bind_run_keys, get_request_groq_model, require_request_key
 from app.state import AGENT_DEFAULT_CATEGORY, ALLOWED_CATEGORIES, Issue, IssueList, ReviewState
 
 logger = logging.getLogger(__name__)
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+# Limit concurrent specialist LLM calls (default 1 = sequential) to avoid Groq TPM 413 bursts
+_MAX_CONCURRENT_AGENT_LLM = max(1, min(2, int(os.getenv("MAX_PARALLEL_AGENTS", "1"))))
+_AGENT_LLM_SEMAPHORE = BoundedSemaphore(_MAX_CONCURRENT_AGENT_LLM)
+
+_CONFIG_DOC_SUFFIXES = (".json", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".md", ".txt")
+_STYLE_DOC_SUFFIXES = (".css", ".scss", ".sass", ".less")
+_AGENT_SKIP_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "style": _CONFIG_DOC_SUFFIXES,
+    "performance": _CONFIG_DOC_SUFFIXES + _STYLE_DOC_SUFFIXES,
+    "tests": _CONFIG_DOC_SUFFIXES + _STYLE_DOC_SUFFIXES,
+    "bug_logic": (".md", ".txt") + _STYLE_DOC_SUFFIXES,
+    # security inspects code + config/templates (secrets, headers, unsafe flags)
+    "security": (".md", ".txt") + _STYLE_DOC_SUFFIXES,
+}
+
+
+def filter_files_for_agent(agent_name: str, diff_files: list[dict]) -> list[dict]:
+    """Return only files relevant to the given specialist agent to cut token usage."""
+    skip = _AGENT_SKIP_SUFFIXES.get(agent_name, ())
+    if not skip:
+        return list(diff_files)
+    kept: list[dict] = []
+    for item in diff_files:
+        fname = (item.get("filename") or "").lower()
+        name = PurePosixPath(fname).name
+        if fname.endswith(skip):
+            continue
+        if agent_name == "tests" and (
+            name.startswith("test_")
+            or name.endswith(("_test.py", ".test.js", ".spec.js", ".test.ts", ".spec.ts"))
+        ):
+            continue
+        kept.append(item)
+    return kept
+
+
+def compute_backoff_seconds(
+    attempt: int,
+    exc: Exception | None = None,
+    *,
+    base: float = 1.0,
+    cap: float = 30.0,
+    rng: random.Random | None = None,
+) -> float:
+    """Exponential backoff with jitter, honoring Retry-After for HTTP 413/429."""
+    if exc is not None:
+        retry_after = extract_retry_after_seconds(exc)
+        if retry_after is not None:
+            jitter = (rng or random).uniform(0.0, 0.4)
+            return min(cap, retry_after + jitter)
+    exp = min(cap, base * (2 ** max(0, attempt - 1)))
+    return min(cap, exp * (rng or random).uniform(0.7, 1.3))
 
 
 def estimate_tokens(text: str) -> int:
@@ -301,17 +366,20 @@ def build_token_batches(
     diff_files: list[dict],
     token_budget: int,
     repo_context: str = "",
+    *,
+    system_prompt_tokens: int = 0,
 ) -> tuple[list[list[dict]], str, int, list[dict]]:
-    """Split ALL reviewable files into batches fitting token_budget; never silently skips files."""
+    """Split ALL reviewable files into batches fitting per-agent token_budget; never silently skips files."""
     budget = max(250, token_budget)
+    effective_budget = max(200, budget - max(0, system_prompt_tokens))
     # Reserve at most 20% of each batch budget for optional repo context
-    max_context_tokens = max(0, budget // 5)
+    max_context_tokens = max(0, effective_budget // 5)
     capped_context = repo_context
     if estimate_tokens(repo_context) > max_context_tokens:
         capped_context = repo_context[: max_context_tokens * 4]
 
     context_tokens = estimate_tokens(capped_context)
-    file_budget = max(120, budget - context_tokens)
+    file_budget = max(120, effective_budget - context_tokens)
     max_single_part_chars = max(400, (file_budget * 4) - 64)
 
     expanded_items: list[dict] = []
@@ -391,13 +459,36 @@ def chunk_diff_files(diff_files: list[dict], max_chars: int) -> list[str]:
     return chunks
 
 
-@retry(
-    retry=retry_if_exception(is_groq_rate_limit_or_timeout),
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=1, max=6),
-    reraise=True,
-)
-def _invoke_with_retry(system_prompt: str, user_prompt: str) -> tuple[IssueList, list[str]]:
+def _invoke_with_retry(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    max_attempts: int = 4,
+    _sleep=time.sleep,
+) -> tuple[IssueList, list[str]]:
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with _AGENT_LLM_SEMAPHORE:
+                return _invoke_once(system_prompt, user_prompt)
+        except Exception as exc:
+            last_exc = exc
+            if not is_groq_rate_limit_or_timeout(exc) or attempt >= max_attempts:
+                raise
+            delay = compute_backoff_seconds(attempt, exc)
+            logger.warning(
+                "Groq rate-limit/413/timeout (%s) on attempt %d/%d; retrying in %.2fs",
+                type(exc).__name__,
+                attempt,
+                max_attempts,
+                delay,
+            )
+            _sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _invoke_once(system_prompt: str, user_prompt: str) -> tuple[IssueList, list[str]]:
     llm = _get_structured_llm()
     messages = [("system", system_prompt), ("human", user_prompt)]
     try:
@@ -445,11 +536,16 @@ def _run_specialist_agent_inner(agent_name: str, system_prompt: str, state: Revi
         return {"findings": []}
 
     settings = get_settings()
-    diff_files = state.get("diff_files", [])
+    diff_files = filter_files_for_agent(agent_name, state.get("diff_files", []))
     repo_context = state.get("repo_context", "")
     budget = state.get("token_budget") or settings.max_pr_token_budget
 
-    batches, capped_context, _, _ = build_token_batches(diff_files, budget, repo_context)
+    batches, capped_context, _, _ = build_token_batches(
+        diff_files,
+        budget,
+        repo_context,
+        system_prompt_tokens=estimate_tokens(system_prompt),
+    )
     if not batches:
         return {"findings": []}
 
@@ -495,7 +591,7 @@ def _run_specialist_agent_inner(agent_name: str, system_prompt: str, state: Revi
                     make_error(
                         "INVALID_LLM_SCHEMA",
                         stage=f"agent:{agent_name}",
-                        root_cause=f"Agent '{agent_name}' dropped {len(dropped)} invalid item(s): {detail[:260]}",
+                        root_cause=f"Agent '{agent_name}' dropped {len(dropped)} invalid item(s): {truncate_word_boundary(detail, 320)}",
                     ).model_dump()
                 )
         except (ReviewPipelineException, MissingUserKeyError):
@@ -507,7 +603,7 @@ def _run_specialist_agent_inner(agent_name: str, system_prompt: str, state: Revi
                 make_error(
                     "INVALID_LLM_SCHEMA",
                     stage=f"agent:{agent_name}",
-                    root_cause=f"Agent '{agent_name}' emitted invalid structured output: {err_text[:320]}",
+                    root_cause=f"Agent '{agent_name}' emitted invalid structured output: {truncate_word_boundary(err_text, 400)}",
                 ).model_dump()
             )
         except Exception as exc:
@@ -528,7 +624,7 @@ def _run_specialist_agent_inner(agent_name: str, system_prompt: str, state: Revi
                         stage=f"agent:{agent_name}",
                         severity="warning",
                         summary=f"Specialist agent '{agent_name}' failed to complete.",
-                        root_cause=f"{type(exc).__name__}: {str(exc)[:180]}",
+                        root_cause=f"{type(exc).__name__}: {truncate_word_boundary(str(exc), 400)}",
                     ).model_dump()
                 )
 

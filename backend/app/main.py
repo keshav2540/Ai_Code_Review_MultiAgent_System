@@ -151,12 +151,22 @@ class _CompatRateBuckets:
 _RATE_BUCKETS = _CompatRateBuckets()
 
 DEFAULT_IGNORE_GLOBS = [
+    "public/output.css",
     "node_modules/**",
     ".venv/**",
     "dist/**",
     "build/**",
     "*.lock",
+    "*.min.js",
+    "*.min.css",
     "*.min.*",
+    "*.map",
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.webp",
+    "*.svg",
 ]
 
 
@@ -323,6 +333,19 @@ def _init_progress(
     return pipeline_steps, agent_statuses
 
 
+def compute_agents_step_status(agent_statuses: dict[str, str]) -> str:
+    """Aggregate specialist agent statuses into completed | partial | failed | skipped."""
+    active = [st for st in agent_statuses.values() if st != "skipped"]
+    if not active:
+        return "skipped"
+    failed_or_warn = [st for st in active if st in ("failed", "warning")]
+    if not failed_or_warn:
+        return "completed"
+    if len(failed_or_warn) == len(active):
+        return "failed"
+    return "partial"
+
+
 def _advance_progress(
     pipeline_steps: dict,
     agent_statuses: dict,
@@ -336,17 +359,27 @@ def _advance_progress(
         pipeline_steps["agents"] = "running"
     elif node_name in AGENTS:
         if agent_statuses.get(node_name) != "skipped":
-            agent_statuses[node_name] = (
-                "warning" if node_output.get("errors") else "completed"
+            node_errors = node_output.get("errors") or []
+            has_failure = any(
+                e.get("severity") == "error"
+                or e.get("code") in ("INTERNAL_REVIEW_ERROR", "GROQ_RATE_LIMIT_OR_TIMEOUT")
+                for e in node_errors
+                if isinstance(e, dict)
             )
+            if has_failure and not (node_output.get("findings") or []):
+                agent_statuses[node_name] = "failed"
+            elif node_errors:
+                agent_statuses[node_name] = "warning"
+            else:
+                agent_statuses[node_name] = "completed"
         if all(st != "pending" for st in agent_statuses.values()):
-            pipeline_steps["agents"] = "completed"
+            pipeline_steps["agents"] = compute_agents_step_status(agent_statuses)
             pipeline_steps["aggregate"] = "running"
     elif node_name == "coverage_recheck":
-        pipeline_steps["agents"] = "completed"
+        pipeline_steps["agents"] = compute_agents_step_status(agent_statuses)
         pipeline_steps["aggregate"] = "running"
     elif node_name == "aggregate":
-        pipeline_steps["agents"] = "completed"
+        pipeline_steps["agents"] = compute_agents_step_status(agent_statuses)
         pipeline_steps["aggregate"] = "completed"
         pipeline_steps["summarize"] = "running"
     elif node_name == "fix_verifier":

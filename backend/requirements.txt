@@ -12,3 +12,5 @@ cryptography
 argon2-cffi
 PyJWT
 mongomock
+tree-sitter
+tree-sitter-javascript

@@ -10,10 +10,11 @@ from app.agents.quality import (
     consolidate_test_findings,
     deduplicate_and_merge,
     normalize_category,
+    resolve_original_agent,
     validate_and_align_lines,
 )
 from app.config import get_settings
-from app.errors import is_groq_rate_limit_or_timeout, make_error
+from app.errors import is_groq_rate_limit_or_timeout, make_error, truncate_word_boundary
 from app.prompts import SUMMARY_PROMPT
 from app.request_keys import bind_run_keys, get_request_groq_model, require_request_key
 from app.state import ReviewState, ValidatedFinding
@@ -28,11 +29,18 @@ def aggregate(state: ReviewState) -> dict:
     validated_findings: list[dict] = []
     schema_errors: list[dict] = []
 
+    recheck_failed = any(
+        isinstance(e, dict) and e.get("stage") == "agent:recheck"
+        for e in (state.get("errors") or [])
+    )
+
     for raw in state.get("findings", []):
         try:
             validated = ValidatedFinding.model_validate(raw)
             item = validated.model_dump()
             item["category"] = normalize_category(item)
+            if recheck_failed or item.get("agent") == "recheck":
+                item["agent"] = resolve_original_agent(item.get("agent", ""), item["category"])
             validated_findings.append(item)
         except ValidationError as exc:
             agent_name = raw.get("agent", "unknown") if isinstance(raw, dict) else "unknown"
@@ -41,7 +49,7 @@ def aggregate(state: ReviewState) -> dict:
                 make_error(
                     "INVALID_LLM_SCHEMA",
                     stage="aggregate",
-                    root_cause=f"Dropped invalid finding from '{agent_name}': {str(exc)[:180]}",
+                    root_cause=f"Dropped invalid finding from '{agent_name}': {truncate_word_boundary(str(exc), 320)}",
                 ).model_dump()
             )
 
@@ -155,9 +163,14 @@ def _summarize_inner(state: ReviewState) -> dict:
     coverage = state.get("coverage") or {}
     cov_line = ""
     if coverage:
+        func_cov = (
+            "n/a"
+            if coverage.get("status") == "n/a"
+            else f"{coverage.get('reviewed_functions', 0)}/{coverage.get('total_functions', 0)}"
+        )
         cov_line = (
             f"\n**Coverage:** {coverage.get('files_reviewed', 0)} file(s) | "
-            f"{coverage.get('reviewed_functions', 0)}/{coverage.get('total_functions', 0)} function(s) reviewed"
+            f"{func_cov} function(s) reviewed"
         )
 
     errors: list[dict] = []
