@@ -37,6 +37,11 @@ def ensure_indexes(db: Database) -> None:
         unique=True,
         name="uniq_user_secrets_user_key",
     )
+    db["groq_key_pool"].create_index(
+        [("user_id", ASCENDING), ("id", ASCENDING)],
+        unique=True,
+        name="uniq_groq_key_pool_user_id",
+    )
     reviews = db["reviews"]
     reviews.create_index([("review_id", ASCENDING)], unique=True, name="uniq_reviews_review_id")
     reviews.create_index(
@@ -89,21 +94,16 @@ def get_user_secrets_collection() -> Collection:
     return get_db()["user_secrets"]
 
 
+def get_groq_key_pool_collection() -> Collection:
+    return get_db()["groq_key_pool"]
+
+
 def get_reviews_collection() -> Collection:
     return get_db()["reviews"]
 
 
 def get_rate_limits_collection() -> Collection:
     return get_db()["rate_limits"]
-
-
-def set_db_client_for_tests(client: Any, db_name: str = "reviewbot_test") -> Database:
-    """Inject a mongomock (or isolated test) MongoClient and create indexes."""
-    global _client, _db
-    _client = client
-    _db = client[db_name]
-    ensure_indexes(_db)
-    return _db
 
 
 def close_db() -> None:

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import logging
 from threading import BoundedSemaphore, Lock
+import time
 from typing import Literal
 from urllib.parse import urlsplit
 import uuid
@@ -24,8 +25,8 @@ from app.github_client import (
     list_reviewable_files,
 )
 from app.graph import AGENTS, full_review_app, review_app
-from app.log_filter import install_secret_redaction_filter
-from app.rate_limit import check_rate_limit, reset_rate_limits
+from app.log_filter import install_secret_redaction_filter, redact_secrets_deep
+from app.rate_limit import check_rate_limit
 from app.request_keys import clear_run_keys, load_user_review_keys, register_run_keys, use_user_keys
 from app.settings_routes import router as settings_router
 
@@ -138,17 +139,6 @@ def _acquire_review_slot() -> BoundedSemaphore:
         )
     return sem
 
-
-# Kept as a compatibility no-op stub for older tests calling _RATE_BUCKETS.clear()
-class _CompatRateBuckets:
-    def clear(self) -> None:
-        try:
-            reset_rate_limits()
-        except Exception:
-            pass
-
-
-_RATE_BUCKETS = _CompatRateBuckets()
 
 DEFAULT_IGNORE_GLOBS = [
     "public/output.css",
@@ -308,14 +298,41 @@ def enforce_rate_limit(user_id: str = Depends(get_current_user)) -> None:
     )
 
 
+def _peek_execution_info(owner_user_id: str | None) -> tuple[str, int, int]:
+    """Return (execution_mode, active_keys, max_concurrency) without decrypting any secrets."""
+    from app.config import get_seed_groq_api_keys, resolve_max_concurrency
+    from app.db import get_groq_key_pool_collection
+
+    count = 0
+    if owner_user_id:
+        try:
+            count = get_groq_key_pool_collection().count_documents(
+                {"user_id": owner_user_id, "enabled": True, "status": {"$ne": "invalid"}}
+            )
+        except Exception:
+            count = 0
+    seed_count = len(get_seed_groq_api_keys())
+    effective_keys = max(1, count + seed_count)
+    max_conc = resolve_max_concurrency(effective_keys)
+    exec_mode = "parallel" if (count + seed_count >= 2 and max_conc > 1) else "sequential"
+    return exec_mode, effective_keys, max_conc
+
+
 def _init_progress(
-    mode: str, enabled_agents: list[str] | None, post_to_github: bool
+    mode: str,
+    enabled_agents: list[str] | None,
+    post_to_github: bool,
+    owner_user_id: str | None = None,
 ) -> tuple[dict, dict]:
     """Initialize step and per-agent status trackers for UI progress bars."""
+    exec_mode, active_keys, max_conc = _peek_execution_info(owner_user_id)
     pipeline_steps = {
         "fastapi": "completed",
         "fetch": "running",
         "agents": "pending",
+        "execution_mode": exec_mode,
+        "active_keys": active_keys,
+        "max_concurrency": max_conc,
         "aggregate": "pending",
         "summarize": "pending",
         "post_review": "skipped"
@@ -346,6 +363,39 @@ def compute_agents_step_status(agent_statuses: dict[str, str]) -> str:
     return "partial"
 
 
+def format_agents_progress(agent_statuses: dict[str, str]) -> str:
+    """Return human-readable progress string such as 'agent 3/5 running' or '5/5 completed'."""
+    active = [st for st in agent_statuses.values() if st != "skipped"]
+    total = len(active)
+    if total == 0:
+        return "0/0 skipped"
+    done = sum(1 for st in active if st in ("completed", "warning", "failed"))
+    if done >= total:
+        return f"{total}/{total} {compute_agents_step_status(agent_statuses)}"
+    return f"agent {done + 1}/{total} running"
+
+
+_STEP_TIMING_KEY: dict[str, str] = {
+    "fetch_diff": "fetch",
+    "fetch_repo_files": "fetch",
+    "deterministic_checks": "deterministic_checks",
+    "specialist_groups": "agents",
+    "coverage_recheck": "recheck",
+    "aggregate": "aggregate",
+    "fix_verifier": "fix_verifier",
+    "summarize": "summarize",
+    "post_review": "post_review",
+}
+
+
+def _record_step_duration(pipeline_steps: dict, node_name: str, duration_ms: float) -> None:
+    key = _STEP_TIMING_KEY.get(node_name)
+    if not key:
+        return
+    durations = pipeline_steps.setdefault("step_durations_ms", {})
+    durations[key] = round(float(durations.get(key, 0.0)) + max(0.0, duration_ms), 1)
+
+
 def _advance_progress(
     pipeline_steps: dict,
     agent_statuses: dict,
@@ -357,6 +407,22 @@ def _advance_progress(
     if node_name in ("fetch_diff", "fetch_repo_files"):
         pipeline_steps["fetch"] = "completed"
         pipeline_steps["agents"] = "running"
+        pipeline_steps["agents_progress"] = format_agents_progress(agent_statuses)
+    elif node_name == "specialist_groups":
+        group_statuses = node_output.get("group_agent_statuses") or {}
+        for name, st in group_statuses.items():
+            if agent_statuses.get(name) != "skipped":
+                agent_statuses[name] = st
+        m = node_output.get("metrics") or {}
+        if m.get("execution_mode"):
+            pipeline_steps["execution_mode"] = m["execution_mode"]
+        if isinstance(m.get("active_keys"), int):
+            pipeline_steps["active_keys"] = m["active_keys"]
+        if isinstance(m.get("max_concurrency"), int):
+            pipeline_steps["max_concurrency"] = m["max_concurrency"]
+        pipeline_steps["agents"] = compute_agents_step_status(agent_statuses)
+        pipeline_steps["agents_progress"] = format_agents_progress(agent_statuses)
+        pipeline_steps["aggregate"] = "running"
     elif node_name in AGENTS:
         if agent_statuses.get(node_name) != "skipped":
             node_errors = node_output.get("errors") or []
@@ -372,11 +438,13 @@ def _advance_progress(
                 agent_statuses[node_name] = "warning"
             else:
                 agent_statuses[node_name] = "completed"
+        pipeline_steps["agents_progress"] = format_agents_progress(agent_statuses)
         if all(st != "pending" for st in agent_statuses.values()):
             pipeline_steps["agents"] = compute_agents_step_status(agent_statuses)
             pipeline_steps["aggregate"] = "running"
     elif node_name == "coverage_recheck":
         pipeline_steps["agents"] = compute_agents_step_status(agent_statuses)
+        pipeline_steps["agents_progress"] = format_agents_progress(agent_statuses)
         pipeline_steps["aggregate"] = "running"
     elif node_name == "aggregate":
         pipeline_steps["agents"] = compute_agents_step_status(agent_statuses)
@@ -402,41 +470,50 @@ def _build_review_record(
     agent_statuses: dict,
     post_to_github: bool,
     owner_user_id: str | None = None,
+    total_duration_ms: float | None = None,
 ) -> dict:
     """Build and persist a normalized review record for PR and Full Code runs."""
     review_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
-    record = {
-        "id": review_id,
-        "owner_user_id": owner_user_id,
-        "mode": mode,
-        "repo": initial_state["repo"],
-        "pr_number": initial_state.get("pr_number"),
-        "branch": initial_state.get("branch"),
-        "target_path": initial_state.get("target_path", ""),
-        "pr_title": final_state.get("pr_title", ""),
-        "decision": final_state.get("decision", "COMMENT"),
-        "summary": final_state.get("summary", ""),
-        "findings": final_state.get("final_findings", []),
-        "coverage": final_state.get("coverage"),
-        "errors": final_state.get("errors", []),
-        "token_estimate": final_state.get("token_estimate", 0),
-        "token_budget": final_state.get(
-            "token_budget", get_settings().max_pr_token_budget
-        ),
-        "batch_count": final_state.get("batch_count", 1),
-        "trimmed_files": final_state.get("trimmed_files", []),
-        "files_scanned": final_state.get(
-            "files_scanned", len(final_state.get("diff_files", []))
-        ),
-        "files_skipped": final_state.get("files_skipped", 0),
-        "inline_comment_count": final_state.get("inline_comment_count", 0),
-        "summary_only_count": final_state.get("summary_only_count", 0),
-        "pipeline_steps": pipeline_steps,
-        "agent_statuses": agent_statuses,
-        "posted_to_github": post_to_github,
-        "created_at": now.isoformat(),
-    }
+    metrics = dict(final_state.get("metrics") or {})
+    if total_duration_ms is not None:
+        metrics["total_duration_ms"] = round(total_duration_ms, 1)
+    if isinstance(pipeline_steps.get("step_durations_ms"), dict):
+        metrics["step_durations_ms"] = dict(pipeline_steps["step_durations_ms"])
+    record = redact_secrets_deep(
+        {
+            "id": review_id,
+            "owner_user_id": owner_user_id,
+            "mode": mode,
+            "repo": initial_state["repo"],
+            "pr_number": initial_state.get("pr_number"),
+            "branch": initial_state.get("branch"),
+            "target_path": initial_state.get("target_path", ""),
+            "pr_title": final_state.get("pr_title", ""),
+            "decision": final_state.get("decision", "COMMENT"),
+            "summary": final_state.get("summary", ""),
+            "findings": final_state.get("final_findings", []),
+            "coverage": final_state.get("coverage"),
+            "errors": final_state.get("errors", []),
+            "token_estimate": final_state.get("token_estimate", 0),
+            "token_budget": final_state.get(
+                "token_budget", get_settings().max_pr_token_budget
+            ),
+            "batch_count": final_state.get("batch_count", 1),
+            "trimmed_files": final_state.get("trimmed_files", []),
+            "files_scanned": final_state.get(
+                "files_scanned", len(final_state.get("diff_files", []))
+            ),
+            "files_skipped": final_state.get("files_skipped", 0),
+            "inline_comment_count": final_state.get("inline_comment_count", 0),
+            "summary_only_count": final_state.get("summary_only_count", 0),
+            "pipeline_steps": pipeline_steps,
+            "agent_statuses": agent_statuses,
+            "metrics": metrics,
+            "posted_to_github": post_to_github,
+            "created_at": now.isoformat(),
+        }
+    )
     if owner_user_id:
         get_reviews_collection().insert_one(
             {
@@ -517,19 +594,29 @@ def _run_graph_sync(
         mode,
         initial_state.get("enabled_agents"),
         post_to_github,
+        owner_user_id=owner_user_id,
     )
     final_state = dict(initial_state)
 
     run_id = register_run_keys(user_keys) if user_keys is not None else None
-    run_state = {**initial_state, "_run_key_id": run_id} if run_id else initial_state
+    run_state = dict(initial_state)
+    if run_id:
+        run_state["_run_key_id"] = run_id
+    if owner_user_id:
+        run_state["_cache_scope"] = owner_user_id
 
     def _exec() -> None:
         nonlocal final_state
+        last_ts = time.perf_counter()
         for stream_kind, chunk in graph_app.stream(
             run_state, stream_mode=["updates", "values"]
         ):
             if stream_kind == "updates" and isinstance(chunk, dict):
+                now_ts = time.perf_counter()
+                elapsed_ms = (now_ts - last_ts) * 1000.0
+                last_ts = now_ts
                 for node_name, node_output in chunk.items():
+                    _record_step_duration(pipeline_steps, node_name, elapsed_ms)
                     _advance_progress(
                         pipeline_steps,
                         agent_statuses,
@@ -540,6 +627,7 @@ def _run_graph_sync(
             elif stream_kind == "values" and isinstance(chunk, dict):
                 final_state = chunk
 
+    run_started = time.perf_counter()
     try:
         if user_keys is not None:
             with use_user_keys(user_keys):
@@ -551,6 +639,15 @@ def _run_graph_sync(
         if slot_semaphore is not None:
             slot_semaphore.release()
 
+    total_ms = round((time.perf_counter() - run_started) * 1000.0, 1)
+    logger.info(
+        "Review completed mode=%s repo=%s total_duration_ms=%.1f findings=%d errors=%d",
+        mode,
+        initial_state.get("repo"),
+        total_ms,
+        len(final_state.get("final_findings") or []),
+        len(final_state.get("errors") or []),
+    )
     return _build_review_record(
         mode=mode,
         initial_state=initial_state,
@@ -559,6 +656,7 @@ def _run_graph_sync(
         agent_statuses=agent_statuses,
         post_to_github=post_to_github,
         owner_user_id=owner_user_id,
+        total_duration_ms=total_ms,
     )
 
 
@@ -581,6 +679,7 @@ def _stream_graph_sse(
         mode,
         initial_state.get("enabled_agents"),
         post_to_github,
+        owner_user_id=owner_user_id,
     )
     final_state = dict(initial_state)
 
@@ -595,19 +694,28 @@ def _stream_graph_sse(
     )
 
     run_id = register_run_keys(user_keys) if user_keys is not None else None
-    run_state = {**initial_state, "_run_key_id": run_id} if run_id else initial_state
+    run_state = dict(initial_state)
+    if run_id:
+        run_state["_run_key_id"] = run_id
+    if owner_user_id:
+        run_state["_cache_scope"] = owner_user_id
 
     try:
 
         def _iter_events() -> Iterator[str]:
             nonlocal final_state
+            last_ts = time.perf_counter()
             for stream_kind, chunk in graph_app.stream(
                 run_state, stream_mode=["updates", "values"]
             ):
                 if stream_kind == "values" and isinstance(chunk, dict):
                     final_state = chunk
                 elif stream_kind == "updates" and isinstance(chunk, dict):
+                    now_ts = time.perf_counter()
+                    elapsed_ms = (now_ts - last_ts) * 1000.0
+                    last_ts = now_ts
                     for node_name, node_output in chunk.items():
+                        _record_step_duration(pipeline_steps, node_name, elapsed_ms)
                         _advance_progress(
                             pipeline_steps,
                             agent_statuses,
@@ -625,12 +733,22 @@ def _stream_graph_sse(
                             },
                         )
 
+        stream_started = time.perf_counter()
         if user_keys is not None:
             with use_user_keys(user_keys):
                 yield from _iter_events()
         else:
             yield from _iter_events()
 
+        stream_ms = round((time.perf_counter() - stream_started) * 1000.0, 1)
+        logger.info(
+            "Streamed review completed mode=%s repo=%s total_duration_ms=%.1f findings=%d errors=%d",
+            mode,
+            initial_state.get("repo"),
+            stream_ms,
+            len(final_state.get("final_findings") or []),
+            len(final_state.get("errors") or []),
+        )
         record = _build_review_record(
             mode=mode,
             initial_state=initial_state,
@@ -639,6 +757,7 @@ def _stream_graph_sse(
             agent_statuses=agent_statuses,
             post_to_github=post_to_github,
             owner_user_id=owner_user_id,
+            total_duration_ms=stream_ms,
         )
         yield _format_sse("result", record)
     except ReviewPipelineException as exc:

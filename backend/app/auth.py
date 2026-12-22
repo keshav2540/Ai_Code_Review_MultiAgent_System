@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import logging
+import os
 import re
 
 from argon2 import PasswordHasher
@@ -14,7 +15,7 @@ from pymongo.errors import DuplicateKeyError
 from app.config import get_settings
 from app.db import assert_plain_str, get_users_collection
 from app.errors import ReviewPipelineException, make_error
-from app.rate_limit import check_rate_limit, get_real_client_ip, reset_rate_limits
+from app.rate_limit import check_rate_limit, get_real_client_ip
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -24,11 +25,6 @@ _USER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{3,64}$")
 _hasher = PasswordHasher()
 # Precomputed dummy hash so missing-user logins run Argon2 too (prevents timing enumeration)
 _DUMMY_PASSWORD_HASH = _hasher.hash("dummy-timing-equalization-password")
-
-
-def reset_login_rate_limits() -> None:
-    """Clear rate-limit buckets in MongoDB (used by tests)."""
-    reset_rate_limits()
 
 
 def _create_session_token(user_id: str) -> tuple[str, int]:
@@ -203,6 +199,56 @@ def logout(response: Response) -> dict:
         path="/",
     )
     return {"status": "logged_out"}
+
+
+@router.post("/demo")
+def demo_login(request: Request, response: Response) -> dict:
+    """Optional one-click 'Try It' login backed strictly by server env DEMO_USER_ID / DEMO_PASSWORD."""
+    check_rate_limit(
+        scope="auth:demo",
+        identity=get_real_client_ip(request),
+        limit=get_settings().login_rate_limit_per_minute,
+        stage="auth:demo",
+        summary="Too many demo login attempts. Please wait a minute.",
+    )
+    demo_uid = os.getenv("DEMO_USER_ID", "").strip()
+    demo_pwd = os.getenv("DEMO_PASSWORD", "")
+    if not demo_uid or len(demo_pwd) < 8 or not _USER_ID_RE.match(demo_uid):
+        raise ReviewPipelineException(
+            make_error(
+                "API_UNAUTHORIZED",
+                stage="auth:demo",
+                summary="Demo account is not configured on this server.",
+                root_cause="DEMO_USER_ID and DEMO_PASSWORD (min 8 chars) are not set in backend/.env.",
+                suggested_fix="Set DEMO_USER_ID and DEMO_PASSWORD in backend/.env (use a dedicated password, never an API key) and restart FastAPI, or register an account.",
+            ),
+            status_code=404,
+        )
+
+    users = get_users_collection()
+    user = users.find_one({"user_id": demo_uid})
+    if not user:
+        now = datetime.now(timezone.utc)
+        try:
+            users.insert_one(
+                {
+                    "user_id": demo_uid,
+                    "password_hash": _hasher.hash(demo_pwd),
+                    "created_at": now,
+                }
+            )
+        except DuplicateKeyError:
+            user = users.find_one({"user_id": demo_uid})
+    if user:
+        try:
+            _hasher.verify(user["password_hash"], demo_pwd)
+        except (VerifyMismatchError, VerificationError, KeyError) as exc:
+            raise _invalid_credentials() from exc
+
+    token, ttl = _create_session_token(demo_uid)
+    _set_session_cookie(response, token, ttl)
+    logger.info("Demo login user_id=%s", demo_uid)
+    return {"user_id": demo_uid, "demo": True}
 
 
 @router.get("/me")

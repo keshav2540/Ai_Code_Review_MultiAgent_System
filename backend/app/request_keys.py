@@ -150,6 +150,18 @@ def load_user_review_keys(
 
     for req_name in required_names:
         if not keys.get(req_name):
+            # Support users who configured keys in the multi-key Groq KeyPool (or GROQ_API_KEYS seed)
+            if req_name == "GROQ_API_KEY":
+                from app.key_pool import KeyPool
+
+                pool = KeyPool.load_for_user(user_id)
+                try:
+                    active = pool.active_entries
+                    if active:
+                        keys["GROQ_API_KEY"] = active[0].plaintext
+                        continue
+                finally:
+                    pool.wipe()
             label = USER_SECRET_MAP[req_name].label
             raise MissingUserKeyError(req_name, label=label, stage="secrets")
 

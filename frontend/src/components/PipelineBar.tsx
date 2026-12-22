@@ -26,14 +26,31 @@ function StatusIcon({ status }: { status: StepStatus }) {
 }
 
 export function PipelineBar({ mode, steps, agentStatuses }: PipelineBarProps) {
-  const nodes: { key: keyof PipelineSteps; label: string; sub: string }[] = [
+  const execMode = steps.execution_mode;
+  const activeKeys = steps.active_keys ?? 1;
+  const modeBadgeLabel =
+    execMode === "parallel"
+      ? `Parallel · ${activeKeys} keys`
+      : execMode === "sequential"
+      ? `Sequential · ${activeKeys} key`
+      : null;
+
+  const nodes: { key: Exclude<keyof PipelineSteps, "agents_progress" | "execution_mode" | "active_keys" | "max_concurrency">; label: string; sub: string }[] = [
     { key: "fastapi", label: "[1] FastAPI", sub: "Auth & Guardrails" },
     {
       key: "fetch",
       label: mode === "pr_review" ? "[2] fetch_diff" : "[2] fetch_repo_files",
       sub: mode === "pr_review" ? "PR Hunks & Context" : "Scoped Tree & Globs",
     },
-    { key: "agents", label: "5 Specialist Agents", sub: "Sequential (TPM-Safe)" },
+    {
+      key: "agents",
+      label: execMode === "parallel" ? "5 Parallel Agents" : "5 Specialist Agents",
+      sub: steps.agents_progress
+        ? modeBadgeLabel
+          ? `${steps.agents_progress} · ${modeBadgeLabel}`
+          : steps.agents_progress
+        : modeBadgeLabel || "TPM-Safe Routing",
+    },
     { key: "aggregate", label: "[3] aggregate", sub: "Recheck, Merge & Verify" },
     { key: "summarize", label: "[4] summarize", sub: "LLM + Fallback" },
     {
@@ -45,8 +62,32 @@ export function PipelineBar({ mode, steps, agentStatuses }: PipelineBarProps) {
 
   return (
     <div className="panel">
-      <div className="section-title" style={{ marginBottom: 10 }}>
-        Live LangGraph Pipeline
+      <div
+        className="section-title"
+        style={{
+          marginBottom: 10,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <span>Live LangGraph Pipeline</span>
+        {modeBadgeLabel && (
+          <span
+            className={`badge ${execMode === "parallel" ? "ok" : "medium"}`}
+            style={{ textTransform: "none", fontWeight: 600 }}
+            title={
+              execMode === "parallel"
+                ? `Running agents concurrently across ${activeKeys} active Groq API keys (max concurrency: ${steps.max_concurrency ?? activeKeys}).`
+                : "Running safely in sequential/merged mode on 1 active Groq API key. Add 2+ keys in Settings -> Groq Key Pool for parallel execution."
+            }
+          >
+            {execMode === "parallel" ? "⚡ " : "→ "}
+            {modeBadgeLabel}
+          </span>
+        )}
       </div>
       <div className="pipeline-steps">
         {nodes.map((node) => {

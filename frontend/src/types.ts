@@ -3,6 +3,7 @@ export type ReviewMode = "pr_review" | "full_code";
 export type AgentName =
   | "security"
   | "bug_logic"
+  | "data_flow"
   | "performance"
   | "style"
   | "tests";
@@ -14,14 +15,24 @@ export type Category =
   | "bug"
   | "performance"
   | "style"
+  | "code-quality"
   | "tests"
-  | "error-handling";
+  | "error-handling"
+  | "data-integrity"
+  | "configuration"
+  | "runtime"
+  | "git-hygiene";
 
 export const ALL_CATEGORIES: { id: Category; label: string }[] = [
   { id: "security", label: "Security" },
+  { id: "runtime", label: "Runtime" },
+  { id: "data-integrity", label: "Data Integrity" },
   { id: "bug", label: "Bug" },
   { id: "error-handling", label: "Error Handling" },
+  { id: "configuration", label: "Configuration" },
+  { id: "git-hygiene", label: "Git Hygiene" },
   { id: "performance", label: "Performance" },
+  { id: "code-quality", label: "Code Quality" },
   { id: "style", label: "Style" },
   { id: "tests", label: "Tests" },
 ];
@@ -39,12 +50,19 @@ export interface ReviewError {
 }
 
 export interface Finding {
+  id?: string;
   agent: AgentName | string;
   file: string;
   line: number;
+  lines?: number[];
   severity: Severity;
   category?: Category;
+  title?: string;
+  description?: string;
   message: string;
+  evidence?: string;
+  impact?: string;
+  recommendation?: string;
   suggestion: string;
   code_fix?: string;
   line_unverified?: boolean;
@@ -76,6 +94,10 @@ export interface PipelineSteps {
   fastapi: StepStatus;
   fetch: StepStatus;
   agents: StepStatus;
+  agents_progress?: string;
+  execution_mode?: "parallel" | "sequential";
+  active_keys?: number;
+  max_concurrency?: number;
   aggregate: StepStatus;
   summarize: StepStatus;
   post_review: StepStatus;
@@ -161,6 +183,7 @@ export interface ReviewConfig {
 export const ALL_AGENTS: { id: AgentName; label: string; description: string }[] = [
   { id: "security", label: "Security", description: "Injections, secrets, XSS, auth, crypto" },
   { id: "bug_logic", label: "Bug / Logic", description: "Null derefs, off-by-one, race conditions" },
+  { id: "data_flow", label: "Data Flow", description: "Cross-file ID/type/shape mismatches & un-awaited saves" },
   { id: "performance", label: "Performance", description: "N+1 queries, nested loops, blocking async" },
   { id: "style", label: "Style", description: "Naming, dead code, duplication, SOLID" },
   { id: "tests", label: "Tests", description: "Missing coverage & edge-case tests" },

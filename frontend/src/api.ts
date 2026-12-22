@@ -196,6 +196,31 @@ export async function loginUser(
   }
 }
 
+export async function loginDemoUser(
+  baseUrl: string
+): Promise<{ user: AuthUser | null; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/auth/demo`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+    });
+    if (!res.ok) {
+      return { user: null, error: await parseErrorResponse(res, cleanBase) };
+    }
+    return { user: (await res.json()) as AuthUser, error: null };
+  } catch (err) {
+    return {
+      user: null,
+      error: makeBackendUnreachableError(
+        cleanBase,
+        err instanceof Error ? err.message : "Network error"
+      ),
+    };
+  }
+}
+
 export async function registerUser(
   baseUrl: string,
   userId: string,
@@ -291,6 +316,184 @@ export async function saveUserPreferences(
         cleanBase,
         err instanceof Error ? err.message : "Network error"
       ),
+    };
+  }
+}
+
+export interface PoolKeyItem {
+  id: string;
+  label: string;
+  masked_preview: string;
+  enabled: boolean;
+  status: "active" | "cooling_down" | "invalid";
+  cooling_down?: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  last_tested_at: string | null;
+}
+
+export interface PoolKeyStatsItem {
+  id: string;
+  label: string;
+  masked_preview: string;
+  enabled: boolean;
+  status: "active" | "cooling_down" | "invalid";
+  models: Record<
+    string,
+    {
+      calls?: number;
+      errors_429?: number;
+      errors_413?: number;
+      errors_auth?: number;
+      errors_5xx?: number;
+      tokens_estimated?: number;
+      tokens_actual?: number;
+      cooldown_remaining_seconds?: number;
+    }
+  >;
+}
+
+export async function fetchPoolKeys(
+  baseUrl: string
+): Promise<{ keys: PoolKeyItem[]; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/keys`, {
+      method: "GET",
+      credentials: "include",
+    });
+    if (!res.ok) return { keys: [], error: await parseErrorResponse(res, cleanBase) };
+    const data = (await res.json()) as { keys?: PoolKeyItem[] };
+    return { keys: data.keys ?? [], error: null };
+  } catch (err) {
+    return {
+      keys: [],
+      error: makeBackendUnreachableError(cleanBase, err instanceof Error ? err.message : "Network error"),
+    };
+  }
+}
+
+export async function fetchPoolKeyStats(
+  baseUrl: string
+): Promise<{ keys: PoolKeyStatsItem[]; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/keys/stats`, {
+      method: "GET",
+      credentials: "include",
+    });
+    if (!res.ok) return { keys: [], error: await parseErrorResponse(res, cleanBase) };
+    const data = (await res.json()) as { keys?: PoolKeyStatsItem[] };
+    return { keys: data.keys ?? [], error: null };
+  } catch (err) {
+    return {
+      keys: [],
+      error: makeBackendUnreachableError(cleanBase, err instanceof Error ? err.message : "Network error"),
+    };
+  }
+}
+
+export async function addPoolKey(
+  baseUrl: string,
+  label: string,
+  apiKey: string
+): Promise<{ item: PoolKeyItem | null; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/keys`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: label.trim(), api_key: apiKey.trim() }),
+    });
+    if (!res.ok) return { item: null, error: await parseErrorResponse(res, cleanBase) };
+    return { item: (await res.json()) as PoolKeyItem, error: null };
+  } catch (err) {
+    return {
+      item: null,
+      error: makeBackendUnreachableError(cleanBase, err instanceof Error ? err.message : "Network error"),
+    };
+  }
+}
+
+export async function updatePoolKey(
+  baseUrl: string,
+  keyId: string,
+  patch: { enabled?: boolean; label?: string }
+): Promise<{ item: PoolKeyItem | null; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/keys/${encodeURIComponent(keyId)}`, {
+      method: "PATCH",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) return { item: null, error: await parseErrorResponse(res, cleanBase) };
+    return { item: (await res.json()) as PoolKeyItem, error: null };
+  } catch (err) {
+    return {
+      item: null,
+      error: makeBackendUnreachableError(cleanBase, err instanceof Error ? err.message : "Network error"),
+    };
+  }
+}
+
+export async function deletePoolKey(
+  baseUrl: string,
+  keyId: string
+): Promise<{ deleted: boolean; error: ReviewError | null }> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/keys/${encodeURIComponent(keyId)}`, {
+      method: "DELETE",
+      credentials: "include",
+    });
+    if (!res.ok) return { deleted: false, error: await parseErrorResponse(res, cleanBase) };
+    return { deleted: true, error: null };
+  } catch (err) {
+    return {
+      deleted: false,
+      error: makeBackendUnreachableError(cleanBase, err instanceof Error ? err.message : "Network error"),
+    };
+  }
+}
+
+export async function testPoolKey(
+  baseUrl: string,
+  keyId: string
+): Promise<{
+  valid: boolean;
+  status: "active" | "invalid";
+  detail: string;
+  error: ReviewError | null;
+}> {
+  const cleanBase = baseUrl.replace(/\/$/, "");
+  try {
+    const res = await fetch(`${cleanBase}/settings/keys/${encodeURIComponent(keyId)}/test`, {
+      method: "POST",
+      credentials: "include",
+    });
+    if (!res.ok) {
+      return {
+        valid: false,
+        status: "invalid",
+        detail: "Key test failed.",
+        error: await parseErrorResponse(res, cleanBase),
+      };
+    }
+    const data = (await res.json()) as {
+      valid: boolean;
+      status: "active" | "invalid";
+      detail: string;
+    };
+    return { valid: data.valid, status: data.status, detail: data.detail, error: null };
+  } catch (err) {
+    return {
+      valid: false,
+      status: "invalid",
+      detail: "Network error.",
+      error: makeBackendUnreachableError(cleanBase, err instanceof Error ? err.message : "Network error"),
     };
   }
 }

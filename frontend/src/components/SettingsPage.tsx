@@ -1,5 +1,6 @@
 import { ArrowLeft, CheckCircle2, KeyRound, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
+import { KeyPoolSection } from "./KeyPoolSection";
 import {
   fetchUserPreferences,
   fetchUserSecrets,
@@ -220,7 +221,14 @@ export function SettingsPage({ apiBase, userId, onBack }: SettingsPageProps) {
         </div>
       ) : (
         <div style={{ display: "grid", gap: 14 }}>
-          {secrets.map((item) => {
+          <KeyPoolSection
+            apiBase={apiBase}
+            legacyGroq={secrets.find((s) => s.key_name === "GROQ_API_KEY" && s.is_saved) ?? null}
+          />
+
+          {secrets
+            .filter((item) => item.key_name !== "GROQ_API_KEY")
+            .map((item) => {
             const isEditing = !item.is_saved || !!editing[item.key_name];
             const draftValue = drafts[item.key_name] ?? "";
             const isSaving = !!saving[item.key_name];

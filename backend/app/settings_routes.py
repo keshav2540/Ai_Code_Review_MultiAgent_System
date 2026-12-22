@@ -19,6 +19,16 @@ from app.config import (
 from app.crypto_service import decrypt_secret, encrypt_secret
 from app.db import assert_plain_str, get_user_secrets_collection, get_users_collection
 from app.errors import ReviewPipelineException, make_error
+from app.key_pool import (
+    add_pool_key,
+    decrypt_pool_key,
+    delete_pool_key,
+    list_pool_keys,
+    mark_pool_key_status,
+    update_pool_key,
+)
+from app.llm_router import get_shared_llm_router
+from app.log_filter import redact_secrets
 from app.rate_limit import check_rate_limit
 
 logger = logging.getLogger(__name__)
@@ -311,3 +321,223 @@ def save_user_preferences(
     user_doc = users.find_one({"user_id": user_id}, {"groq_model": 1, "groq_model_updated_at": 1})
     logger.info("Updated GROQ_MODEL preference user_id=%s custom=%s", user_id, bool(cleaned))
     return _build_preferences_response(user_doc)
+
+
+# ============================================================
+# Multi-Key Groq Pool endpoints (AES-256-GCM, masked-only API)
+# ============================================================
+
+
+class AddPoolKeyRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=64)
+    api_key: str = Field(min_length=1, max_length=256)
+
+
+class UpdatePoolKeyRequest(BaseModel):
+    enabled: bool | None = None
+    label: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+@router.post("/keys", status_code=201)
+def create_pool_key(
+    payload: AddPoolKeyRequest,
+    user_id: str = Depends(get_current_user),
+) -> dict:
+    """Encrypt and store a new Groq API key in the user's pool (returns masked metadata only)."""
+    check_rate_limit(
+        scope="settings:keys:add",
+        identity=user_id,
+        limit=get_settings().settings_rate_limit_per_minute,
+        stage="settings:keys:add",
+        summary="Too many key additions. Please wait a minute.",
+    )
+    try:
+        return add_pool_key(user_id, payload.label, payload.api_key)
+    except ValueError as exc:
+        safe_msg = redact_secrets(str(exc))
+        raise ReviewPipelineException(
+            make_error(
+                "SECRET_VALIDATION_ERROR",
+                stage="settings:keys:add",
+                summary=safe_msg,
+                root_cause=safe_msg,
+            ),
+            status_code=400,
+        ) from exc
+
+
+@router.get("/keys/stats")
+def get_pool_key_stats(user_id: str = Depends(get_current_user)) -> dict:
+    """Return per-key usage and (key, model) cooldown stats (masked keys only)."""
+    check_rate_limit(
+        scope="settings:read",
+        identity=user_id,
+        limit=get_settings().settings_rate_limit_per_minute,
+        stage="settings:keys:stats",
+    )
+    masked = list_pool_keys(user_id)
+    return {"keys": get_shared_llm_router().get_stats(masked)}
+
+
+@router.get("/keys")
+def get_pool_keys(user_id: str = Depends(get_current_user)) -> dict:
+    """List masked Groq API keys owned by the logged-in user with live cooldown status."""
+    check_rate_limit(
+        scope="settings:read",
+        identity=user_id,
+        limit=get_settings().settings_rate_limit_per_minute,
+        stage="settings:keys:list",
+    )
+    masked = list_pool_keys(user_id)
+    stats_by_id = {s["id"]: s for s in get_shared_llm_router().get_stats(masked)}
+    enriched: list[dict] = []
+    for item in masked:
+        stat = stats_by_id.get(item["id"])
+        cooling = stat is not None and stat.get("status") == "cooling_down"
+        effective_status = stat["status"] if stat else item["status"]
+        enriched.append(
+            {
+                **item,
+                "status": effective_status,
+                "cooling_down": cooling,
+            }
+        )
+    return {"keys": enriched}
+
+
+@router.patch("/keys/{key_id}")
+def patch_pool_key(
+    key_id: str,
+    payload: UpdatePoolKeyRequest,
+    user_id: str = Depends(get_current_user),
+) -> dict:
+    """Enable/disable or rename a user-owned Groq pool key."""
+    check_rate_limit(
+        scope="settings:write",
+        identity=user_id,
+        limit=get_settings().settings_rate_limit_per_minute,
+        stage="settings:keys:patch",
+    )
+    try:
+        updated = update_pool_key(
+            user_id,
+            key_id,
+            enabled=payload.enabled,
+            label=payload.label,
+        )
+    except ValueError as exc:
+        safe_msg = redact_secrets(str(exc))
+        raise ReviewPipelineException(
+            make_error("SECRET_VALIDATION_ERROR", stage="settings:keys:patch", summary=safe_msg, root_cause=safe_msg),
+            status_code=400,
+        ) from exc
+    if not updated:
+        raise ReviewPipelineException(
+            make_error(
+                "SECRET_VALIDATION_ERROR",
+                stage="settings:keys:patch",
+                summary="Key not found.",
+                root_cause="No Groq API key with that ID exists for your account.",
+            ),
+            status_code=404,
+        )
+    return updated
+
+
+@router.delete("/keys/{key_id}")
+def remove_pool_key(
+    key_id: str,
+    user_id: str = Depends(get_current_user),
+) -> dict:
+    """Delete a user-owned Groq pool key."""
+    check_rate_limit(
+        scope="settings:delete",
+        identity=user_id,
+        limit=get_settings().settings_rate_limit_per_minute,
+        stage="settings:keys:delete",
+    )
+    try:
+        deleted = delete_pool_key(user_id, key_id)
+    except ValueError as exc:
+        raise ReviewPipelineException(
+            make_error("SECRET_VALIDATION_ERROR", stage="settings:keys:delete", summary=redact_secrets(str(exc))),
+            status_code=400,
+        ) from exc
+    if not deleted:
+        raise ReviewPipelineException(
+            make_error(
+                "SECRET_VALIDATION_ERROR",
+                stage="settings:keys:delete",
+                summary="Key not found.",
+                root_cause="No Groq API key with that ID exists for your account.",
+            ),
+            status_code=404,
+        )
+    return {"id": key_id, "deleted": True}
+
+
+@router.post("/keys/{key_id}/test")
+def test_pool_key(
+    key_id: str,
+    user_id: str = Depends(get_current_user),
+) -> dict:
+    """Validate a pooled Groq key with a tiny read-only API call; updates active/invalid status."""
+    check_rate_limit(
+        scope="settings:keys:test",
+        identity=user_id,
+        limit=get_settings().settings_test_rate_limit_per_minute,
+        stage="settings:keys:test",
+        summary="Too many key test requests. Please wait a minute.",
+    )
+    try:
+        clean_id = assert_plain_str(key_id, "key_id")
+    except ValueError as exc:
+        raise ReviewPipelineException(
+            make_error("SECRET_VALIDATION_ERROR", stage="settings:keys:test", summary=redact_secrets(str(exc))),
+            status_code=400,
+        ) from exc
+
+    try:
+        value = decrypt_pool_key(user_id, clean_id)
+    except RuntimeError:
+        return {"id": clean_id, "valid": False, "status": "invalid", "detail": "Unable to decrypt saved key."}
+
+    if not value:
+        raise ReviewPipelineException(
+            make_error(
+                "SECRET_VALIDATION_ERROR",
+                stage="settings:keys:test",
+                summary="Key not found.",
+                root_cause="No Groq API key with that ID exists for your account.",
+            ),
+            status_code=404,
+        )
+
+    try:
+        resp = httpx.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {value}"},
+            timeout=10.0,
+        )
+        if resp.status_code == 200:
+            mark_pool_key_status(user_id, clean_id, "active", tested=True)
+            get_shared_llm_router().clear_key_invalid(clean_id)
+            return {"id": clean_id, "valid": True, "status": "active", "detail": "Groq API key is valid."}
+        if resp.status_code in (401, 403):
+            mark_pool_key_status(user_id, clean_id, "invalid", tested=True)
+            return {
+                "id": clean_id,
+                "valid": False,
+                "status": "invalid",
+                "detail": f"Groq rejected key (HTTP {resp.status_code}).",
+            }
+        return {
+            "id": clean_id,
+            "valid": False,
+            "status": "active",
+            "detail": redact_secrets(f"Groq returned HTTP {resp.status_code}."),
+        }
+    except Exception:
+        return {"id": clean_id, "valid": False, "status": "active", "detail": "Connection test failed (network error)."}
+    finally:
+        del value

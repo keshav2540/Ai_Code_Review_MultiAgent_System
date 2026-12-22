@@ -74,6 +74,7 @@ function createInitialAgents(enabledAgents: AgentName[]): AgentStatuses {
   return {
     security: enabledAgents.includes("security") ? "pending" : "skipped",
     bug_logic: enabledAgents.includes("bug_logic") ? "pending" : "skipped",
+    data_flow: enabledAgents.includes("data_flow") ? "pending" : "skipped",
     performance: enabledAgents.includes("performance") ? "pending" : "skipped",
     style: enabledAgents.includes("style") ? "pending" : "skipped",
     tests: enabledAgents.includes("tests") ? "pending" : "skipped",
@@ -139,13 +140,20 @@ export function App() {
   >([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
-  const NOTICE_CODES = useMemo(() => new Set(["REVIEW_EVENT_DOWNGRADED"]), []);
+  const NOTICE_CODES = useMemo(
+    () => new Set(["REVIEW_EVENT_DOWNGRADED", "INVALID_LLM_SCHEMA"]),
+    []
+  );
 
   const pushNotification = (err: ReviewError) => {
     const id = `${err.code}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const title =
+      err.code === "INVALID_LLM_SCHEMA" && err.stage
+        ? `${err.summary} (${err.stage})`
+        : err.summary;
     setNotifications((prev) => [
-      ...prev.filter((n) => n.title !== err.summary),
-      { id, title: err.summary, message: err.root_cause },
+      ...prev.filter((n) => !(n.title === title && n.message === err.root_cause)),
+      { id, title, message: err.root_cause },
     ]);
     window.setTimeout(() => {
       setNotifications((prev) => prev.filter((n) => n.id !== id));
@@ -564,6 +572,11 @@ export function App() {
     setRunning(false);
   };
 
+  const modeHistory = useMemo(
+    () => history.filter((item) => item.mode === config.mode),
+    [history, config.mode]
+  );
+
   const filteredFindings = useMemo(() => {
     const list = currentRecord?.findings ?? [];
     const q = searchQuery.trim().toLowerCase();
@@ -749,12 +762,16 @@ export function App() {
         </div>
 
         <div className="topbar-right">
-          {history.length > 0 && (
+          {modeHistory.length > 0 && (
             <select
               className="select topbar-select"
-              value={currentRecord?.id ?? ""}
+              value={
+                currentRecord && currentRecord.mode === config.mode
+                  ? currentRecord.id
+                  : ""
+              }
               onChange={(e) => {
-                const found = history.find((item) => item.id === e.target.value);
+                const found = modeHistory.find((item) => item.id === e.target.value);
                 if (found) {
                   setCurrentRecord(found);
                   setSteps(found.pipeline_steps);
@@ -763,12 +780,16 @@ export function App() {
                   applyDiagnostics(found.errors || []);
                 }
               }}
-              aria-label="Recent Runs"
+              aria-label={
+                config.mode === "pr_review" ? "PR Review Runs" : "Full Code Runs"
+              }
             >
               <option value="" disabled>
-                Runs ({history.length})
+                {config.mode === "pr_review"
+                  ? `PR Runs (${modeHistory.length})`
+                  : `Full Runs (${modeHistory.length})`}
               </option>
-              {history.map((item) => {
+              {modeHistory.map((item) => {
                 const repoShort = item.repo.includes("/")
                   ? item.repo.split("/").pop() || item.repo
                   : item.repo;

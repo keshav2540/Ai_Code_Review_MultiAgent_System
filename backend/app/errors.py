@@ -234,8 +234,17 @@ def extract_retry_after_seconds(exc: Exception) -> float | None:
     return None
 
 
+def is_http_413(exc: Exception) -> bool:
+    """Return True when an exception indicates HTTP 413 / request too large (must split, not just wait)."""
+    status = getattr(exc, "status_code", None)
+    if status == 413:
+        return True
+    text = str(exc).lower()
+    return "413" in text or "request too large" in text or "payload too large" in text
+
+
 def is_groq_rate_limit_or_timeout(exc: Exception) -> bool:
-    """Return True when an exception indicates an LLM rate limit (429/413 TPM) or timeout."""
+    """Return True when an exception indicates an LLM rate limit (429/413 TPM), timeout, or connection error."""
     name = type(exc).__name__.lower()
     text = str(exc).lower()
     status = getattr(exc, "status_code", None)
@@ -244,12 +253,16 @@ def is_groq_rate_limit_or_timeout(exc: Exception) -> bool:
     return (
         "ratelimit" in name
         or "timeout" in name
+        or "connection" in name
+        or "connecterror" in name
         or "429" in text
         or "413" in text
         or "rate limit" in text
         or "tokens per minute" in text
         or "request too large" in text
         or "timed out" in text
+        or "connection error" in text
+        or "connection reset" in text
     )
 
 

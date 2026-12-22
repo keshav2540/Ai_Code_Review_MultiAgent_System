@@ -90,6 +90,109 @@ def validate_groq_model_name(model_name: str) -> str | None:
     return None
 
 
+_ALLOWED_AGENT_MODEL_KEYS = frozenset(
+    {"security", "bug_logic", "performance", "style", "tests", "data_flow", "recheck"}
+)
+
+
+def get_agent_models() -> dict[str, str]:
+    """Read optional AGENT_MODELS JSON map fresh from env (no lru_cache)."""
+    import json
+
+    raw = os.getenv("AGENT_MODELS", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in parsed.items():
+        if k in _ALLOWED_AGENT_MODEL_KEYS and isinstance(v, str) and v.strip():
+            if validate_groq_model_name(v.strip()) is None:
+                out[k] = v.strip()
+    return out
+
+
+def get_model_for_agent(agent_name: str, fallback_model: str) -> str:
+    """Return configured per-agent model from AGENT_MODELS, else fallback_model."""
+    models = get_agent_models()
+    return models.get(agent_name) or fallback_model
+
+
+DEFAULT_MODEL_FALLBACK: tuple[str, ...] = (
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+)
+
+
+def get_model_fallback() -> tuple[str, ...]:
+    """Read MODEL_FALLBACK (JSON array or comma-separated) fresh from env, best to cheapest."""
+    import json
+
+    raw = os.getenv("MODEL_FALLBACK", "").strip()
+    if not raw:
+        return DEFAULT_MODEL_FALLBACK
+    items: list[str] = []
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                items = [str(x).strip() for x in parsed if isinstance(x, str) and x.strip()]
+        except Exception:
+            items = []
+    else:
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+    valid = [m for m in items if validate_groq_model_name(m) is None]
+    return tuple(dict.fromkeys(valid)) or DEFAULT_MODEL_FALLBACK
+
+
+def sanitize_model_env_key(model: str) -> str:
+    """Convert a model name like 'openai/gpt-oss-120b' into 'OPENAI_GPT_OSS_120B'."""
+    return re.sub(r"[^A-Za-z0-9]+", "_", (model or "").strip()).strip("_").upper()
+
+
+def get_tpm_limit_for_model(model: str) -> int:
+    """Read TPM_LIMIT_<MODEL> fresh from env, falling back to TPM_LIMIT (default 8000)."""
+    env_key = f"TPM_LIMIT_{sanitize_model_env_key(model)}"
+    raw = os.getenv(env_key, "").strip()
+    if raw:
+        try:
+            return max(500, int(raw))
+        except ValueError:
+            pass
+    raw_global = os.getenv("TPM_LIMIT", "").strip()
+    if raw_global:
+        try:
+            return max(500, int(raw_global))
+        except ValueError:
+            pass
+    return 8000
+
+
+def get_seed_groq_api_keys() -> list[str]:
+    """Read optional comma-separated GROQ_API_KEYS seed/fallback (empty by default)."""
+    raw = os.getenv("GROQ_API_KEYS", "").strip()
+    if not raw:
+        return []
+    return [k.strip() for k in raw.split(",") if k.strip()]
+
+
+def resolve_max_concurrency(active_key_count: int) -> int:
+    """Default MAX_CONCURRENCY to number of active keys (capped 1..8); honor explicit env override."""
+    raw = os.getenv("MAX_CONCURRENCY", "").strip()
+    if raw:
+        try:
+            return max(1, min(8, int(raw)))
+        except ValueError:
+            pass
+    return max(1, min(8, max(1, active_key_count)))
+
+
 def _parse_bool(value: str | None, default: bool) -> bool:
     if value is None:
         return default
@@ -153,6 +256,11 @@ class Settings:
     max_patch_chars: int = 6000
     max_context_chars: int = 2000
     max_pr_token_budget: int = 6000
+    tpm_limit: int = 8000
+    max_prompt_tokens: int = 3500
+    max_output_tokens: int = 4096
+    max_concurrency: int = 2
+    max_router_wait_seconds: float = 90.0
     max_inline_comments: int = 25
     default_dry_run: bool = True
 
@@ -190,6 +298,11 @@ def get_settings() -> Settings:
         max_patch_chars=int(os.getenv("MAX_PATCH_CHARS", "6000")),
         max_context_chars=int(os.getenv("MAX_CONTEXT_CHARS", "2000")),
         max_pr_token_budget=int(os.getenv("MAX_PR_TOKEN_BUDGET", "6000")),
+        tpm_limit=max(500, int(os.getenv("TPM_LIMIT", "8000"))),
+        max_prompt_tokens=max(400, int(os.getenv("MAX_PROMPT_TOKENS", "3500"))),
+        max_output_tokens=max(256, int(os.getenv("MAX_OUTPUT_TOKENS", "4096"))),
+        max_concurrency=resolve_max_concurrency(2),
+        max_router_wait_seconds=max(0.0, float(os.getenv("MAX_ROUTER_WAIT_SECONDS", "90"))),
         max_inline_comments=int(os.getenv("MAX_INLINE_COMMENTS", "25")),
         default_dry_run=_parse_bool(os.getenv("DEFAULT_DRY_RUN"), True),
     )

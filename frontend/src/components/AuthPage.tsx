@@ -1,6 +1,6 @@
-import { Lock, Moon, Sun, UserPlus } from "lucide-react";
+import { Lock, Moon, Sparkles, Sun, UserPlus } from "lucide-react";
 import { type FormEvent, useState } from "react";
-import { type AuthUser, loginUser, registerUser } from "../api";
+import { type AuthUser, loginDemoUser, loginUser, registerUser } from "../api";
 
 interface AuthPageProps {
   apiBase: string;
@@ -63,6 +63,20 @@ export function AuthPage({
       return;
     }
 
+    setPassword("");
+    setConfirmPassword("");
+    onAuthenticated(res.user);
+  };
+
+  const handleDemoLogin = async () => {
+    setError(null);
+    setSubmitting(true);
+    const res = await loginDemoUser(apiBase);
+    setSubmitting(false);
+    if (res.error || !res.user) {
+      setError(res.error?.summary || "Demo login is not available.");
+      return;
+    }
     setPassword("");
     setConfirmPassword("");
     onAuthenticated(res.user);
@@ -207,6 +221,16 @@ export function AuthPage({
               : mode === "login"
               ? "Sign In"
               : "Create Account"}
+          </button>
+
+          <button
+            type="button"
+            className="secondary-btn"
+            disabled={submitting}
+            onClick={() => void handleDemoLogin()}
+            style={{ width: "100%", justifyContent: "center" }}
+          >
+            <Sparkles size={14} /> Try It
           </button>
         </form>
 
