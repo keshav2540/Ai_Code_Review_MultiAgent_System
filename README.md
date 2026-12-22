@@ -1,140 +1,95 @@
-# Multi-Agent AI Code Reviewer
+# Multi-Agent AI Code Reviewer (Code Review Studio)
 
-An on-demand GitHub Pull Request and repository code review system built with **LangGraph**, **LangChain**, **Groq**, **FastAPI**, **Pydantic v2**, and **React (Code Review Studio)**. You enter a repository and PR number (or branch/path in Full Code Review mode), optionally select files within a token budget, and run 5 specialized AI agents in parallel—then an aggregator deduplicates, ranks, and formats inline review comments plus a summary.
+An on-demand GitHub Pull Request and Full Code review system built with **LangGraph**, **LangChain**, **Groq**, **FastAPI**, **MongoDB Atlas**, **Pydantic v2**, and **React (Vite + TypeScript)**.
+
+Enter a repository (`owner/repo`) and PR number (or branch/path in Full Code mode), optionally pick files within a token budget, and run **6 specialized AI agents** alongside **deterministic static checks** (no LLM). Results are deduplicated with function-level clustering, classified by content, scrubbed of secrets, summarized deterministically, and streamed live to the UI over SSE.
 
 ---
 
 ## Table of Contents
 
-- [Overview](#overview)
-- [System Architecture](#system-architecture)
-- [Agent Responsibilities](#agent-responsibilities)
-- [LangGraph Workflow](#langgraph-workflow)
+- [Features](#features)
+- [Architecture](#architecture)
+- [Specialist Agents & Quality Gates](#specialist-agents--quality-gates)
 - [Tech Stack](#tech-stack)
 - [Project Structure](#project-structure)
-- [Quick Start & Local Testing](#quick-start--local-testing)
+- [Local Development](#local-development)
 - [Environment Variables](#environment-variables)
+- [Deployment (Render + Vercel)](#deployment-render--vercel)
 - [API Endpoints](#api-endpoints)
-- [Challenges & Mitigations](#challenges--mitigations)
-- [Data Privacy & Retention](#data-privacy--retention)
-- [Future Improvements](#future-improvements)
-- [Detailed Documentation](#detailed-documentation)
+- [Security & Secret Redaction](#security--secret-redaction)
 
 ---
 
-## Overview
+## Features
 
-Manual code reviews are slow, and reviewer fatigue leads to missed bugs, security vulnerabilities, and inconsistent standards. Conversely, a single monolithic `"review this code"` LLM prompt produces generic, noisy feedback.
-
-This project solves both problems with a **parallel multi-agent architecture**:
-
-- **Focused Specialists:** Each agent uses a narrow, role-specific prompt with negative instructions to minimize overlap and improve accuracy.
-- **Parallel Speed:** All 5 specialist agents analyze the PR diff concurrently via LangGraph fan-out, keeping total latency close to a single agent call.
-- **Structured & Reliable:** Pydantic v2 (`with_structured_output`) enforces strict JSON schemas (`file`, `line`, `severity`, `message`, `suggestion`).
-- **Modular & Debuggable:** Adding a new reviewer (e.g., Documentation Agent) requires adding a single graph node, and each agent trace is observable individually via LangSmith.
-
-### End-to-End Flow
-
-1. A developer enters a repository (`owner/repo`) and PR number (or branch/path) in **Code Review Studio** or calls `POST /review` / `POST /full-review`.
-2. Optionally, the UI loads the token-aware file list (`POST /files/preview`) so the developer can select specific files within the token budget.
-3. The FastAPI backend fetches the PR diff (or scoped repository files) via the GitHub API and enforces token/context budgets.
-4. LangGraph runs the enabled specialist agents in parallel on the budgeted files.
-5. The Aggregator validates schemas, deduplicates findings, ranks them by severity, and computes `REQUEST_CHANGES` vs `COMMENT`.
-6. Results stream live to the UI over SSE. In PR Review mode, inline comments (max 25) and summary are only posted to GitHub when `dry_run=false`.
-
----
-
-## System Architecture
-
-```mermaid
-flowchart TD
-    Dev["Developer: Code Review Studio UI / Manual API"] --> API["FastAPI Server (Auth Guard + Rate Limit + SSE)"]
-    API --> LG["LangGraph Orchestrator (Fetch Diff/Files, Token Budget, Shared State)"]
-
-    Static["Static Tools (Optional: Bandit / Semgrep / ESLint)"] -.-> LG
-    LG <--> Groq["Groq LLM (Llama 3.3 70B Versatile)"]
-
-    LG --> A1["Security Agent"]
-    LG --> A2["Bug / Logic Agent"]
-    LG --> A3["Performance Agent"]
-    LG --> A4["Style / Best Practice Agent"]
-    LG --> A5["Test Coverage Agent"]
-
-    A1 --> Agg["Aggregator (Dedupe, Severity Rank, Final Summary)"]
-    A2 --> Agg
-    A3 --> Agg
-    A4 --> Agg
-    A5 --> Agg
-
-    Agg --> GH["GitHub API (Inline Review Comments + Summary)"]
-```
+- **Two Review Modes:**
+  - **PR Review:** Reviews changed unified diff hunks (`dry_run=true` by default). Posts up to 25 inline comments + summary to GitHub only when `dry_run=false`.
+  - **Full Code Review:** Reviews scoped repository branches/paths with pre-fetch junk filtering (`node_modules/`, `.git/`, `dist/`, `build/`, `venv/`, `__pycache__/`). Never posts to GitHub.
+- **Per-Mode Run History:** PR Review mode shows only PR run history; Full Code mode shows only Full Code run history.
+- **Deterministic Checks (Full Code, No LLM):** Missing declared dependencies in `node_modules` (`critical` `runtime`), tracked `node_modules` (`high` `git-hygiene`), `node --check` on JS, `ejs.compile`/scriptlet checks, git-history secret scan (with fallback for commits truncated by GitHub's API), missing `main` file, unused dependencies, `npm start` depending on `devDependencies`, missing `.env.example`, `express.static` after routes, `PORT` fallback, missing global error-handling middleware, duplicate images, empty templates, and tracked `data/*.json`.
+- **Cross-File Verification & Clustering:**
+  - Verifies EJS partial includes (e.g., `views/partials/head.ejs`) to drop false-positive duplicate `</head>` / missing `<html>` findings and emit the single root issue on the partial.
+  - Clusters findings by `(file, enclosing_function, root_symptom)` using Python `ast` and `tree-sitter`/regex for JS. Keeps highest severity, all unique `lines`, real `±1` source evidence, and appends `(+N more)` only to `message`.
+- **Content-Based Categorization & Severity Calibration:**
+  - Hardcoded secrets are always `security`; `security` is only assigned for genuine security risks (secrets, `eval`/`exec`, injection, path traversal, auth, CSRF, XSS, deserialization, weak crypto).
+  - `tests` findings are always `low`; missing startup modules and committed secrets are `critical`; hanging error handlers are at least `high`.
+- **Multi-Key Groq Pool & LLM Reliability:**
+  - Per-user AES-256-GCM encrypted Groq API keys with model-first, then key fallback (`LLMRouter`) and independent per-`(key, model)` 60s sliding-window TPM limiters.
+  - Bounded concurrency (max 3 parallel specialist agents), exponential backoff + jitter on `RateLimit`/`Timeout`/`Connection` errors, HTTP `413` split-and-retry, automatic `404` model skip, empty-response retry with doubled `max_tokens` (capped at `8000`) and low reasoning effort, and tolerant JSON parsing with a single strict retry.
+  - Non-fatal `INVALID_LLM_SCHEMA` warnings appear as dismissible toast pop-ups instead of cluttering the Errors drawer.
+- **Deterministic Summary & Structured Output:**
+  - Every finding includes `id`, `severity`, `category`, `file`, `lines`, `title`, `description`, `evidence`, `impact`, and `recommendation` (plus `suggestion`, `code_fix`, `line_unverified`, `fix_needs_review`, `merged_agents`).
+  - Severity table, category counts, and **Top 5 Priorities** are computed strictly in code; the LLM writes only a single short qualitative narrative sentence with no numbers.
+  - Per-step timings (`step_durations_ms`) are recorded in `pipeline_steps` and `metrics`.
 
 ---
 
-## Agent Responsibilities
-
-| Agent                           | Focus Areas                                                                                                                      | Example Finding                                       |
-| :------------------------------ | :------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------- |
-| **Security Agent**              | SQL injection, hardcoded secrets/API keys, XSS, insecure deserialization, weak auth/crypto, path traversal, unsafe `eval`/`exec` | `critical` — API key hardcoded in `config.py` line 12 |
-| **Bug / Logic Agent**           | Null/undefined dereferences, off-by-one errors, faulty conditionals, unhandled exceptions, race conditions                       | `high` — Possible `None` dereference at line 48       |
-| **Performance Agent**           | N+1 queries, nested loops, blocking calls in async code, missing indexes or caching                                              | `medium` — DB query inside `for` loop                 |
-| **Style / Best Practice Agent** | Naming, dead code, duplication, overly long functions, missing docstrings, SOLID violations                                      | `low` — Function handles 3 responsibilities; split it |
-| **Test Coverage Agent**         | New logic lacking tests, missing edge cases, concrete test suggestions                                                           | `medium` — No test covering the empty-list case       |
-| **Aggregator**                  | Deduplication, severity ranking, PR summary, `COMMENT` vs `REQUEST_CHANGES` decision                                             | Final formatted Markdown review + inline comments     |
-
-> **Implementation Tip:** Start by building 3 core agents (`security`, `bug_logic`, `style`) end-to-end, then incrementally add `performance` and `tests`.
-
----
-
-## LangGraph Workflow
-
-LangGraph orchestrates a `StateGraph` with parallel fan-out and fan-in. Parallel nodes write to a shared `findings` list using `Annotated[list[dict], operator.add]` so concurrent agents merge results instead of overwriting each other.
+## Architecture
 
 ```mermaid
 flowchart LR
-    START((START)) --> fetch_diff["fetch_diff"]
-    fetch_diff --> chunk_files["chunk_files"]
-    chunk_files --> load_context["load_context (repo rules, README)"]
-
-    load_context --> security["security"]
-    load_context --> bug_logic["bug_logic"]
-    load_context --> performance["performance"]
-    load_context --> style["style"]
-    load_context --> tests["tests"]
-
-    security --> aggregate["aggregate"]
-    bug_logic --> aggregate
-    performance --> aggregate
-    style --> aggregate
-    tests --> aggregate
-
-    aggregate --> summarize["summarize"]
-    summarize --> gate{"severity gate (critical/high?)"}
-    gate -->|Yes| post_req["post_review (REQUEST_CHANGES)"]
-    gate -->|No| post_cmt["post_review (COMMENT)"]
-    post_req --> END((END))
-    post_cmt --> END
+    UI["React UI (Code Review Studio)"] --> API["FastAPI (JWT Cookie Auth + CSRF + Rate Limit + SSE)"]
+    API --> Fetch["fetch_diff / fetch_repo_files (Pre-fetch junk filter)"]
+    Fetch --> Det["deterministic_checks (full_code only, no LLM)"]
+    Det --> Agents["specialist_groups (LLMRouter, max concurrency 3)"]
+    Agents --> Recheck["coverage_recheck (AST/JS/EJS coverage)"]
+    Recheck --> Agg["aggregate (template verify, cluster, calibrate, redact)"]
+    Agg --> FV["fix_verifier (syntax & conflict checks)"]
+    FV --> Sum["summarize (deterministic table + Top 5 + 1-line narrative)"]
+    Sum --> Post["post_review (PR mode & dry_run=false only)"]
 ```
+
+> **Note:** Both `backend/Dockerfile` and `backend/Procfile` run Uvicorn with `--workers 1` because `TokenLimiter` windows and `LLMRouter` cooldowns are held in memory per process.
+
+---
+
+## Specialist Agents & Quality Gates
+
+| Component | Role |
+| :-- | :-- |
+| `security` | Secrets, injections, XSS, CSRF, auth/permissions, path traversal, unsafe `eval`/`exec`, weak crypto |
+| `bug_logic` | Logic defects, edge cases, undefined variables, unhandled exceptions, resource leaks |
+| `data_flow` | Cross-file type/shape bugs across controllers, models, DB utils, and sampled `data/*.json` (string-vs-number IDs, orphan refs, un-awaited saves before redirect) |
+| `performance` | N+1 queries, nested loops, blocking I/O, missing caching/indexes, unbounded memory growth *(routed to controllers & models)* |
+| `style` | Maintainability, dead code, unused imports/vars, naming, docstrings |
+| `tests` | Missing unit/edge-case test coverage *(always `low`, routed to controllers & models)* |
+| `deterministic_checks` | Static, runtime, and git-hygiene checks without LLM calls (`full_code` mode) |
+| `aggregate` / `fix_verifier` / `summarize` | Cross-file partial verification, function-level clustering, real source evidence, patch syntax/conflict validation, secret redaction, and deterministic summary |
 
 ---
 
 ## Tech Stack
 
-| Layer                            | Technology                                                       | Purpose                                                                      |
-| :------------------------------- | :--------------------------------------------------------------- | :--------------------------------------------------------------------------- |
-| **Language**                     | Python 3.11+                                                     | Strong AI/LLM ecosystem                                                      |
-| **Orchestration**                | LangGraph                                                        | Stateful workflow graph, parallel fan-out/fan-in, conditional edges, retries |
-| **LLM Framework**                | LangChain (`langchain-groq`, `langchain-core`)                   | Prompt templates, structured output, tool abstractions                       |
-| **LLM Provider**                 | Groq (`llama-3.3-70b-versatile`; `8B Instant` for lighter tasks) | High-speed inference with accessible free tier                               |
-| **Structured Output**            | Pydantic v2 + `with_structured_output`                           | Strictly validated JSON responses from every agent                           |
-| **Backend API**                  | FastAPI + Uvicorn                                                | Manual review API, SSE streaming, and auto-generated `/docs`                 |
-| **GitHub Integration**           | PyGithub (REST API); GitHub App in prod                          | Fetching PR diffs/files and posting inline review comments                   |
-| **Database _(Optional)_**        | PostgreSQL (Neon) / SQLite                                       | Review history, repo settings, dashboard storage                             |
-| **Static Analysis _(Optional)_** | Bandit, Semgrep, ESLint, Ruff                                    | Ground LLM findings with deterministic static checks                         |
-| **Code Parsing _(Optional)_**    | `tree-sitter`                                                    | Language-aware, function-level diff chunking                                 |
-| **Observability**                | LangSmith (or Langfuse)                                          | Per-agent trace inspection, token usage, latency                             |
-| **Deploy**                       | Docker + Render / Railway / AWS EC2                              | Containerized deployment                                                     |
-| **Dashboard**                    | React + Vite + TypeScript                                        | Code Review Studio UI for manual PR & Full Code reviews                      |
+| Layer | Technology |
+| :-- | :-- |
+| **Backend** | Python 3.12+, FastAPI, Uvicorn, Pydantic v2 |
+| **AI Orchestration** | LangGraph, LangChain (`langchain-groq`, `langchain-core`), Groq |
+| **Code Parsing** | Python `ast`, `tree-sitter` + `tree-sitter-javascript` |
+| **GitHub** | PyGithub (REST API with retry/backoff) |
+| **Database & Auth** | MongoDB Atlas (`pymongo[srv]`), Argon2 (`argon2-cffi`), JWT (`PyJWT`), AES-256-GCM (`cryptography`) |
+| **Frontend** | React 19, Vite 6, TypeScript, Lucide Icons |
+| **Deploy** | Docker / Render (backend) + Vercel (frontend) |
 
 ---
 
@@ -144,66 +99,57 @@ flowchart LR
 multi_agent _code_reviewer/
 ├── backend/
 │   ├── app/
-│   │   ├── main.py              # FastAPI app (/files/preview, /review, /full-review, /reviews, /health)
-│   │   ├── config.py            # Environment config loaded from backend/.env
-│   │   ├── errors.py            # Structured ReviewError diagnostics & exception mapping
-│   │   ├── github_client.py     # PR diff & scoped full-repo fetchers, inline comment posting
-│   │   ├── graph.py             # PR Review & Full Code Review LangGraph StateGraphs
-│   │   ├── state.py             # ReviewState TypedDict & strict ValidatedFinding schema
-│   │   ├── prompts.py           # Untrusted-delimiter prompts for 5 specialist agents
+│   │   ├── main.py                  # FastAPI app, routes, SSE streaming, per-step timing
+│   │   ├── config.py                # Env settings, model fallback, TPM limits, secret defs
+│   │   ├── auth.py                  # Argon2 + httpOnly JWT cookie auth
+│   │   ├── crypto_service.py        # AES-256-GCM per-user secret encryption
+│   │   ├── db.py                    # MongoDB Atlas client & collections
+│   │   ├── key_pool.py              # Encrypted multi-key Groq KeyPool
+│   │   ├── llm_router.py            # Model-first, key-fallback router with cooldowns
+│   │   ├── token_limiter.py         # Per-(key, model) 60s TPM limiter & file caches
+│   │   ├── rate_limit.py            # MongoDB-backed per-user/IP rate limiter
+│   │   ├── log_filter.py            # Secret redaction (logs, strings, recursive dicts/lists)
+│   │   ├── errors.py                # Structured ReviewError catalog & exception mapping
+│   │   ├── request_keys.py          # Request-scoped decrypted key vault
+│   │   ├── settings_routes.py       # /settings/secrets, /settings/preferences, /settings/keys
+│   │   ├── github_client.py         # PR/repo fetchers, junk filter, git-history secret scan, posting
+│   │   ├── deterministic_checks.py  # Non-LLM static/runtime/git-hygiene checks
+│   │   ├── graph.py                 # PR Review & Full Code LangGraph StateGraphs
+│   │   ├── state.py                 # ReviewState & Pydantic finding schemas
+│   │   ├── prompts.py               # Untrusted-delimiter prompts
 │   │   └── agents/
-│   │       ├── base.py          # Token budgeter, chunking, structured LLM runner & retries
+│   │       ├── base.py              # Tolerant JSON parser, retry/backoff, file routing
+│   │       ├── groups.py            # Bounded parallel execution (max concurrency 3)
+│   │       ├── quality.py           # Content categories, clustering, evidence, template & fix checks
+│   │       ├── aggregator.py        # Normalization, deterministic summary & Top-5 priorities
 │   │       ├── security.py
 │   │       ├── bug_logic.py
+│   │       ├── data_flow.py
 │   │       ├── performance.py
 │   │       ├── style.py
-│   │       ├── tests.py
-│   │       └── aggregator.py    # Schema validation, dedupe, severity gate & fallback summary
-│   ├── tests/
-│   │   ├── test_core.py
-│   │   ├── test_full_review.py
-│   │   └── test_e2e_scenarios.py
+│   │       └── tests.py
 │   ├── requirements.txt
 │   ├── Dockerfile
+│   ├── Procfile
 │   └── .env.example
-├── frontend/                    # Code Review Studio (React + Vite + TypeScript)
+├── frontend/
 │   ├── src/
-│   │   ├── App.tsx              # Mode switcher, config panel, tabs & diagnostics
-│   │   ├── api.ts               # SSE stream client & CORS/unreachable error builder
+│   │   ├── App.tsx                  # Mode switcher, per-mode run history, toast warnings, tabs
+│   │   ├── api.ts                   # REST & SSE client
 │   │   ├── types.ts
-│   │   └── components/
-│   │       ├── PipelineBar.tsx
-│   │       ├── KpiCards.tsx
-│   │       └── ErrorDrawer.tsx  # Troubleshooting & suggested fix drawer
-│   ├── tests/
-│   │   └── error_drawer.test.ts
+│   │   └── components/              # AuthPage, ConfigPanel, SettingsPage, KeyPoolSection, PipelineBar, KpiCards, ErrorDrawer
+│   ├── public/code-review.svg
 │   ├── package.json
+│   ├── vercel.json
 │   └── .env.example
-├── docs/
-│   ├── ARCHITECTURE.md
-│   └── BUILD_PLAN.md
 └── README.md
-```
-
-### Core Backend Dependencies (`backend/requirements.txt`)
-
-```text
-fastapi
-uvicorn[standard]
-langgraph
-langchain
-langchain-groq
-pydantic>=2
-PyGithub
-httpx
-python-dotenv
 ```
 
 ---
 
-## Quick Start & Local Testing
+## Local Development
 
-### 1. Backend Setup (`backend/`)
+### 1. Backend
 
 ```powershell
 cd backend
@@ -212,23 +158,33 @@ python -m venv .venv
 copy .env.example .env
 ```
 
-Fill in the server-level variables inside `backend/.env`:
+Set the required server variables in `backend/.env`:
 
-- `MONGODB_URI` (MongoDB Atlas `mongodb+srv://...` connection string)
-- `MONGODB_DB_NAME` (e.g. `reviewbot_studio`)
-- `JWT_SECRET` (`python -c "import secrets;print(secrets.token_urlsafe(32))"`)
-- `ENCRYPTION_KEY` (`python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"`)
-- For **local HTTP dev only**, set `COOKIE_SECURE=false`. **In production, always serve over HTTPS with `COOKIE_SECURE=true` so `httpOnly` + `Secure` session cookies are protected in transit.**
-
-User-level secrets (`GROQ_API_KEY`, `GITHUB_TOKEN`, optional `LANGCHAIN_API_KEY`) are entered per user in the **Settings** page after login and stored AES-256-GCM encrypted in MongoDB Atlas.
-
-Then start FastAPI:
-
-```powershell
-.\.venv\Scripts\uvicorn.exe app.main:app --reload --port 8000
+```ini
+MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/
+MONGODB_DB_NAME=reviewbot_studio
+JWT_SECRET=<at-least-16-char-random-secret>
+ENCRYPTION_KEY=<base64-encoded-32-random-bytes>
+APP_ENV=development
+COOKIE_SECURE=false
+COOKIE_SAMESITE=lax
+CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://[::1]:5173
 ```
 
-### 2. Frontend Setup (`frontend/` — Code Review Studio)
+Generate secrets with Python:
+
+```powershell
+python -c "import secrets;print(secrets.token_urlsafe(32))"
+python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"
+```
+
+Start the API server:
+
+```powershell
+.\.venv\Scripts\uvicorn.exe app.main:app --reload --port 8000 --workers 1
+```
+
+### 2. Frontend
 
 ```powershell
 cd frontend
@@ -236,119 +192,93 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. `Dry Run` is enabled by default so testing never posts accidental comments to GitHub.
+Open `http://localhost:5173`, register/sign in, open **Settings**, and save your **GitHub Token** (`ghp_...` / `github_pat_...`) and one or more **Groq API Keys** (`gsk_...`). Keys are encrypted per user in MongoDB Atlas.
 
-### 3. Run Automated Verification Tests
+Production build check:
 
 ```powershell
-# Backend unit & end-to-end scenario tests
-cd backend
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-
-# Frontend build & error-drawer diagnostic tests
 cd frontend
-npm test
 npm run build
-```
-
-### 4. Test Manually via `POST /review` or `POST /full-review`
-
-```powershell
-# PR Review (dry_run=true default)
-curl -X POST http://localhost:8000/review `
-  -H "Content-Type: application/json" `
-  -d '{"repo": "owner/test-repo", "pr_number": 1, "dry_run": true}'
-
-# Full Code Review (branch/path/ignore-glob scoped, never posts to GitHub)
-curl -X POST http://localhost:8000/full-review `
-  -H "Content-Type: application/json" `
-  -d '{"repo": "owner/test-repo", "branch": "main", "target_path": "app"}'
 ```
 
 ---
 
-## Environment Variables (`backend/.env`)
+## Environment Variables
 
-```ini
-GROQ_API_KEY=
-GROQ_MODEL=llama-3.3-70b-versatile
-GITHUB_TOKEN=                        # Or GitHub App credentials for production
-CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://[::1]:5173
-REVIEW_API_KEY=                      # Optional X-API-Key guard for manual/UI endpoints
-RATE_LIMIT_PER_MINUTE=30
-MAX_PR_TOKEN_BUDGET=6000
-MAX_CONTEXT_CHARS=2000
-DEFAULT_DRY_RUN=true
-LANGCHAIN_TRACING_V2=false           # Optional: LangSmith tracing
-LANGCHAIN_API_KEY=                   # Optional: LangSmith API key
-```
+### Backend (`backend/.env` / Render)
+
+| Variable | Required | Description |
+| :-- | :-- | :-- |
+| `MONGODB_URI` | Yes | MongoDB Atlas connection string (`mongodb+srv://...`) |
+| `MONGODB_DB_NAME` | Yes | Database name (default `reviewbot_studio`) |
+| `JWT_SECRET` | Yes | Session signing key (minimum 16 characters) |
+| `ENCRYPTION_KEY` | Yes | Base64-encoded 32-byte key for AES-256-GCM secret encryption |
+| `ENCRYPTION_KEY_VERSION` | No | Key version integer (default `1`) |
+| `APP_ENV` | Yes | `development` or `production` |
+| `COOKIE_SECURE` | Yes | Must be `true` when `APP_ENV=production` or `COOKIE_SAMESITE=none` |
+| `COOKIE_SAMESITE` | No | `lax` (recommended with Vercel `/api` proxy), `strict`, or `none` |
+| `CORS_ALLOWED_ORIGINS` | Yes | Comma-separated exact frontend origins (no `*`) |
+| `GROQ_MODEL` | No | Default Groq model ID |
+| `MODEL_FALLBACK` | No | Ordered JSON array or CSV of fallback Groq models |
+| `AGENT_MODELS` | No | Optional JSON map overriding starting model per agent |
+| `TPM_LIMIT` / `TPM_LIMIT_<MODEL>` | No | Per-model tokens-per-minute limits |
+| `MAX_PROMPT_TOKENS` | No | Per-call prompt token cap (default `3500`) |
+| `MAX_OUTPUT_TOKENS` | No | Default output `max_tokens` (default `4096`) |
+| `MAX_CONCURRENCY` | No | Override parallel agent count (specialist group runner caps at `3`) |
+| `MAX_CONCURRENT_REVIEWS` | No | Global simultaneous review cap (default `5`) |
+| `TRUST_PROXY_HOPS` | No | Reverse proxy hop count (Render: `1`) |
+| `DEMO_USER_ID` / `DEMO_PASSWORD` | No | Optional one-click demo account (disabled when blank) |
+
+### Frontend (`frontend/.env` / Vercel)
+
+| Variable | Description |
+| :-- | :-- |
+| `VITE_API_BASE_URL` | `http://localhost:8000` locally, `/api` on Vercel with `vercel.json` proxy |
+
+---
+
+## Deployment (Render + Vercel)
+
+### Backend on Render (Docker or Python Web Service)
+1. Ensure all files in `backend/app/` and `frontend/src/` are committed to Git.
+2. Create a Render Web Service with Root Directory `backend`:
+   - Using `Dockerfile` (already runs `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1`), **or**
+   - Native Python using `Procfile` start command.
+   - *(Optional)* Install Node.js in the Dockerfile if you want `node --check` and JS/EJS patch syntax checks active inside the container.
+3. Configure all required production environment variables (`MONGODB_URI`, `MONGODB_DB_NAME`, `JWT_SECRET`, `ENCRYPTION_KEY`, `APP_ENV=production`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=lax`, `CORS_ALLOWED_ORIGINS=https://<your-vercel-domain>`).
+4. Set `MODEL_FALLBACK` and `GROQ_MODEL` to models enabled on your Groq account.
+5. Verify `GET https://<your-render-service>.onrender.com/health` returns `{"status": "ok"}`.
+
+### Frontend on Vercel
+1. Replace `YOUR-RENDER-SERVICE.onrender.com` in `frontend/vercel.json` with your real Render service URL.
+2. Import the repository in Vercel with Root Directory `frontend` and Build Command `npm run build` (Output Directory `dist`).
+3. Set `VITE_API_BASE_URL=/api` in Vercel Project Environment Variables.
+4. Deploy. All `/api/*` requests proxy same-origin to Render so `httpOnly` + `SameSite=lax` session cookies work cleanly.
 
 ---
 
 ## API Endpoints
 
-### Backend API (FastAPI)
-
-| Endpoint                   | Description                                                                                            |
-| :------------------------- | :----------------------------------------------------------------------------------------------------- |
-| `POST /files/preview`      | Lists PR or repo files with per-file estimated tokens and token-budget fit                             |
-| `POST /review`             | Manual PR review trigger (`dry_run=true` by default) with token budget, file selection & agent toggles |
-| `POST /review/stream`      | SSE stream emitting `step`, `result`, and structured `error` events for PR review                      |
-| `POST /full-review`        | Branch/path/ignore-glob scoped Full Code Review (never calls `post_review`)                            |
-| `POST /full-review/stream` | SSE stream emitting `step`, `result`, and structured `error` events for Full Code Review               |
-| `GET /reviews/{id}`        | Returns stored review summary, findings, token metrics, and structured diagnostics                     |
-| `GET /reviews?repo=`       | Lists historical reviews filtered by repository                                                        |
-| `GET /health`              | Health/uptime check (`{"status": "ok"}`)                                                               |
-
-### GitHub REST API Usage
-
-| Method & Endpoint                                | Usage                                                             |
-| :----------------------------------------------- | :---------------------------------------------------------------- |
-| `GET /repos/{owner}/{repo}/pulls/{n}`            | Fetch PR metadata (title, description, base/head branches)        |
-| `GET /repos/{owner}/{repo}/pulls/{n}/files`      | Fetch changed files and unified diff patches                      |
-| `GET /repos/{owner}/{repo}/contents/{path}?ref=` | Fetch full file contents when extra surrounding context is needed |
-| `POST /repos/{owner}/{repo}/pulls/{n}/reviews`   | Submit review (`body`, inline `comments`, and `event`)            |
-| `POST /repos/{owner}/{repo}/issues/{n}/comments` | Post general summary comment                                      |
-| `POST /repos/{owner}/{repo}/check-runs`          | _(Optional)_ Report pass/fail check status on the PR              |
-
-> **Auth Note:** A Personal Access Token (PAT) works well during development. For production, use a **GitHub App** (App ID + private key -> JWT -> installation token) scoped to **Pull requests (read/write)**, **Contents (read)**, and **Metadata (read)**.
+| Method & Path | Auth | Description |
+| :-- | :-- | :-- |
+| `GET /health` | No | Uptime check (`{"status": "ok"}`) |
+| `POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `GET /auth/me` | Mixed | User accounts & session cookie management |
+| `GET / PUT /settings/secrets`, `POST /settings/secrets/test` | Yes | Per-user encrypted `GITHUB_TOKEN` & `GROQ_API_KEY` (masked previews only) |
+| `GET / PUT /settings/preferences` | Yes | Per-user Groq model preference |
+| `GET / POST /settings/keys`, `PATCH / DELETE /settings/keys/{id}`, `POST /settings/keys/{id}/test`, `GET /settings/keys/stats` | Yes | Multi-key Groq pool management & cooldown stats |
+| `POST /prs/suggest` | Yes | List recent PRs for a repository |
+| `POST /paths/suggest` | Yes | List branches and non-junk directories |
+| `POST /files/preview` | Yes | Token-aware file list for PR or Full Code mode |
+| `POST /review`, `POST /review/stream` | Yes | Trigger PR review (sync or SSE; `dry_run=true` default) |
+| `POST /full-review`, `POST /full-review/stream` | Yes | Trigger Full Code review (sync or SSE; never posts to GitHub) |
+| `GET /reviews`, `GET /reviews/{id}`, `DELETE /reviews` | Yes | List, inspect, or clear the logged-in user's review history |
 
 ---
 
-## Challenges & Mitigations
+## Security & Secret Redaction
 
-| Challenge                         | Mitigation                                                                                                                                        |
-| :-------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Large diffs & LLM rate limits** | Chunk diffs per file, skip lockfiles/binaries, enforce a max patch size, and add retry/backoff across Groq calls                                  |
-| **Hallucinated issues**           | Enforce strict `"changed lines only"` prompts with `temperature=0`, cross-check against static tools (Bandit/Semgrep), and add a confidence field |
-| **Duplicate comments**            | Deduplicate in the Aggregator by `(file, line)` keeping highest severity; update/resolve prior bot comments on new pushes                         |
-| **GitHub inline line mismatch**   | Parse patch hunks to map findings to valid `RIGHT`-side diff line numbers; move unmappable findings into the PR summary                           |
-| **Secrets exposure**              | Store keys in `.env`/secret managers, optionally enforce `REVIEW_API_KEY`, and never log tokens                                                   |
-
----
-
-## Data Privacy & Retention
-
-- **Minimal Code Exposure:** Only modified diff patches (and optional targeted file context) are sent to the LLM inference endpoint—not the full repository history.
-- **Self-Hosting Option:** Because the system is built on LangChain/LangGraph and OpenAI-compatible endpoints, Groq can be swapped for a self-hosted or VPC-hosted model when reviewing private/proprietary codebases.
-- **No Secret Logging:** Auth tokens and API keys must never be persisted in application logs.
-- **Data Retention Policy:** Review findings stored in an optional database should follow your repository's retention policy and avoid storing raw source code outside transient in-memory processing.
-
----
-
-## Future Improvements
-
-- Repo-specific rules configuration via `.reviewbot.yml`
-- Auto-fix patches formatted as GitHub **Suggested Changes** blocks
-- Codebase-wide RAG for deeper cross-file context
-- Developer feedback loop (thumbs up/down reactions on bot comments)
-- Multi-language AST chunking via `tree-sitter`
-- Optional MCP tool integration (e.g., letting the Security agent look up function callers across the repo)
-
----
-
-## Detailed Documentation
-
-- [**Function-by-Function Working Reference**](file:///c:/Users/HP/OneDrive/Desktop/null/multi_agent%20_code_reviewer/docs/FUNCTIONS_REFERENCE.md) — Complete breakdown of every module, class, and function across `backend/` and `frontend/`.
-- [**Architecture, Code Reference & Prompts**](file:///c:/Users/HP/OneDrive/Desktop/null/multi_agent%20_code_reviewer/docs/ARCHITECTURE.md) — LangGraph state design, core Python module templates, agent prompt engineering, JSON schemas, and MCP integration notes.
-- [**10-Day Build Plan, Deployment & APIs**](file:///c:/Users/HP/OneDrive/Desktop/null/multi_agent%20_code_reviewer/docs/BUILD_PLAN.md) — Day-by-day implementation roadmap, production deployment pipeline, and testing guide.
+- **Per-user encrypted storage:** `GITHUB_TOKEN`, `GROQ_API_KEY`, and pooled keys are encrypted with AES-256-GCM (fresh 12-byte nonce, per-user/key AAD) and decrypted only in memory for the duration of a single request.
+- **No secret leakage:** `redact_secrets()` and `redact_secrets_deep()` redact `sk-`, `gsk_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`/`github_pat_`, `AKIA`/`ASIA`, `AIza`, `xox*-`, DB URL credentials, auth headers, and literal values assigned to names matching `(key|secret|token|password|passwd|api)` across logs, findings, `evidence`, `code_fix`, summaries, stored MongoDB records, and GitHub payloads.
+- **Prompt-injection isolation:** Untrusted code, diffs, `.reviewbot.yml`, and `CONTRIBUTING.md` are wrapped in `<untrusted_*>` delimiters.
+- **CSRF & Cookie protection:** `httpOnly` JWT cookies paired with `Origin`/`Referer` validation against `CORS_ALLOWED_ORIGINS` on state-changing requests.
+- **Never commit `.env`:** Keep real secrets only in local `backend/.env` or your host's environment variable settings.
